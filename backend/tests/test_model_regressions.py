@@ -322,3 +322,45 @@ def test_deepseek_redacts_ocr_user_and_history_secrets(settings):
         assert secret not in json.dumps(seen["body"], ensure_ascii=False)
     assert "ja" in json.dumps(seen["body"], ensure_ascii=False)
     assert "[原始文字已隐藏]" in json.dumps(seen["body"], ensure_ascii=False)
+
+def _landmark_payload(candidates, *, margin, generic_margin):
+    return {
+        "status": "ok",
+        "image_sha256": "a" * 64,
+        "margin": margin,
+        "generic_margin": generic_margin,
+        "candidates": candidates,
+    }
+
+
+def test_landmark_response_requires_specific_cosine_and_margins(settings):
+    gateway = StreetClipGateway(settings)
+    top = {
+        "value": "temple_of_heaven", "label": "天坛", "country_iso": "CN",
+        "city": "Beijing", "city_zh": "北京", "raw_cosine": 0.31,
+    }
+    runner_up = {
+        "value": "forbidden_city", "label": "故宫", "country_iso": "CN",
+        "city": "Beijing", "city_zh": "北京", "raw_cosine": 0.23,
+    }
+
+    hit = gateway.validate_landmark_response(
+        _landmark_payload([top, runner_up], margin=0.08, generic_margin=0.07)
+    )
+    assert hit is not None
+    assert hit["country_iso"] == "CN"
+    assert hit["label"] == "天坛"
+    assert hit["city_id"]
+
+    assert gateway.validate_landmark_response(
+        _landmark_payload([top, runner_up], margin=0.08, generic_margin=0.0)
+    ) is None
+    assert gateway.validate_landmark_response(
+        _landmark_payload([top, {**runner_up, "raw_cosine": 0.305}], margin=0.005, generic_margin=0.07)
+    ) is None
+    assert gateway.validate_landmark_response(
+        _landmark_payload([{**top, "raw_cosine": 0.2}, runner_up], margin=0.08, generic_margin=0.07)
+    ) is None
+    assert gateway.validate_landmark_response(
+        _landmark_payload([], margin=0.0, generic_margin=0.0)
+    ) is None

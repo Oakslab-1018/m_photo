@@ -36,9 +36,9 @@ class BuildingAnalyzer(BaseAnalyzer):
             confidence = 0.5
             evidence = "高明度中性灰，可能为现代玻璃幕墙建筑"
         else:
-            value = "generic"
-            confidence = 0.25
-            evidence = "建筑风格不明显"
+            # 无法从画面判断风格时不产出线索：显示「建筑风格不明显」只会
+            # 制造噪音（例如自由女神像这类主体，颜色启发式本来就判断不了）。
+            return []
 
         return [
             Clue(

@@ -114,7 +114,6 @@ const enterEase = { duration: 0.24, ease: [0.2, 0.7, 0.2, 1] as const }
       <span class="reasoning-task-chip__copy">
         <span>定位任务</span>
         <strong>定位助手</strong>
-        <small>{{ liveStatus.text }}</small>
       </span>
       <span class="live-dot" :class="liveStatus.tone" aria-hidden="true" />
     </motion.button>
@@ -170,21 +169,6 @@ const enterEase = { duration: 0.24, ease: [0.2, 0.7, 0.2, 1] as const }
           </template>
         </div>
       </header>
-
-      <motion.div
-        :key="`${liveStatus.tone}:${liveStatus.text}`"
-        class="reasoning-live"
-        :class="liveStatus.tone"
-        role="status"
-        aria-live="polite"
-        :initial="reduceMotion ? false : { opacity: 0.4 }"
-        :animate="{ opacity: 1 }"
-        :transition="{ duration: reduceMotion ? 0 : 0.2 }"
-      >
-        <span class="live-dot" aria-hidden="true" />
-        <span>{{ liveStatus.text }}</span>
-        <span v-if="questionPending" class="chat-alert">待回答</span>
-      </motion.div>
 
       <div class="reasoning-body" :class="{ 'has-legacy-candidates': !guidedActive }">
         <motion.div

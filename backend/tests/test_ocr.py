@@ -28,7 +28,9 @@ from backend.app.domain.geolocation.analysis.ocr import (  # noqa: E402
     REC_MODEL_KEY,
     SERVER_MODEL_PROFILE,
     OCRAnalyzer,
+    OCRLine,
     RapidOCREngine,
+    merge_hangul_lines,
     normalize_provider,
     sanitize_diagnostic,
 )
@@ -422,6 +424,45 @@ class OCRSettingsTest(unittest.TestCase):
         self.assertEqual(
             settings.ocr_language_min_confidence, DEFAULT_OCR_LANGUAGE_MIN_CONFIDENCE
         )
+
+
+class HangulMergeTests(unittest.TestCase):
+    """The Chinese rec model has no Hangul; a Korean pass must replace it."""
+
+    @staticmethod
+    def _line(text, box, confidence=0.9):
+        return OCRLine(text=text, confidence=confidence, bbox=box)
+
+    @staticmethod
+    def _box(x, y, w=100, h=20):
+        return [[x, y], [x + w, y], [x + w, y + h], [x, y + h]]
+
+    def test_hangul_line_replaces_overlapping_latin_misread(self):
+        primary = [self._line("HEALI", self._box(0, 0), 0.55)]
+        secondary = [self._line("오공반점", self._box(2, 1), 0.96)]
+        merged = merge_hangul_lines(primary, secondary)
+        self.assertEqual([line.text for line in merged], ["오공반점"])
+
+    def test_unrelated_primary_lines_are_kept(self):
+        primary = [
+            self._line("HEALI", self._box(0, 0), 0.55),
+            self._line("24 HOURS", self._box(0, 200), 0.9),
+        ]
+        secondary = [self._line("오공반점", self._box(2, 1), 0.96)]
+        merged = merge_hangul_lines(primary, secondary)
+        self.assertEqual([line.text for line in merged], ["24 HOURS", "오공반점"])
+
+    def test_secondary_without_hangul_is_ignored(self):
+        primary = [self._line("a.net", self._box(0, 0), 0.6)]
+        secondary = [self._line("a.net", self._box(0, 0), 0.6)]
+        merged = merge_hangul_lines(primary, secondary)
+        self.assertEqual([line.text for line in merged], ["a.net"])
+
+    def test_existing_hangul_line_is_not_duplicated(self):
+        primary = [self._line("서울", self._box(0, 0), 0.9)]
+        secondary = [self._line("서울", self._box(1, 1), 0.95)]
+        merged = merge_hangul_lines(primary, secondary)
+        self.assertEqual([line.text for line in merged], ["서울"])
 
 
 if __name__ == "__main__":

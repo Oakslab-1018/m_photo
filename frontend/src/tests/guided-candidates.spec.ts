@@ -13,6 +13,7 @@ import type {
 import {
   confidenceCountryCandidates,
   countryConfidenceShortcut,
+  matchLevel,
   selectTopGuidedCandidates,
 } from '@/utils/guided'
 
@@ -60,6 +61,20 @@ function renderPanel(overrides: Record<string, unknown> = {}): Promise<string> {
     }),
   )
 }
+
+describe('match level', () => {
+  it('uses a scale calibrated for country image cosine', () => {
+    expect(matchLevel(0.2202, 'cosine')).toBe('较高')
+    expect(matchLevel(0.2, 'cosine')).toBe('中')
+    expect(matchLevel(0.17, 'cosine')).toBe('较低')
+    expect(matchLevel(0.15, 'cosine')).toBe('低')
+  })
+
+  it('keeps the text-image scale for city candidates', () => {
+    expect(matchLevel(0.271, 'city_text_cosine')).toBe('较高')
+    expect(matchLevel(0.235, 'city_text_cosine')).toBe('中')
+  })
+})
 
 describe('guided candidate Top-5', () => {
   it('dedupes by target, sorts finite scores descending and fills with catalog-only rows', () => {
@@ -178,7 +193,7 @@ describe('guided candidate Top-5', () => {
     expect(html).not.toContain('Catalog second')
     expect(html).toContain('>5<')
     expect(html).toContain('候选前五')
-    expect(html).toContain('匹配 0.900（不是概率）')
+    expect(html).toContain('匹配程度：高')
     expect(html).toContain('目录候选')
   })
 

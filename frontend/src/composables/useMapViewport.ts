@@ -132,6 +132,8 @@ export function toMapMarkers(
   return scores.map((score, rank) => {
     const position = latLngToPercent(score.lat, score.lng)
     const confirmed = confirmedIso === score.iso
+    // 候选国家统一中文显示，无译名时回退原名。
+    const label = score.name_zh || score.name || score.iso
     return {
       score,
       rank,
@@ -140,7 +142,7 @@ export function toMapMarkers(
       size: `${markerSize(score.score)}px`,
       color: confirmed ? '#ef4444' : markerColor(rank),
       scoreText: scoreLabel(score),
-      title: `${score.name_zh}（${scoreLabel(score)}）` +
+      title: `${label}（${scoreLabel(score)}）` +
         (confirmed
           ? '，已确认国家（不是照片 GPS）'
           : '，候选国家，双击可确认（不是照片 GPS）'),

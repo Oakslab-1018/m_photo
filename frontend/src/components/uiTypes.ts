@@ -24,7 +24,7 @@ export interface LiveStatus {
   text: string
 }
 
-/** Shared data contract for the candidate/reference surface. */
+/** Shared data contract for the candidate surface. */
 export interface CandidatePanelBindings {
   scores: CountryScore[]
   confirmedIso: string | null

@@ -7,6 +7,7 @@ session obtained from :mod:`backend.app.deps`.
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from pathlib import Path
 
@@ -34,7 +35,7 @@ from ..schemas import (
 from ..services.chat import ChatService
 from ..services.geo_session import GeoSessionService
 from ..services.pipeline import PipelineService
-from ..services.model_gateway import StreetClipGateway, build_inference_notice
+from ..services.model_gateway import StreetClipGateway, build_inference_notice, clean_image
 from ..services.region_analysis import RegionAnalysisService, provider_signature
 from ..domain.geolocation.clue import dicts_to_clues
 from ..domain.geolocation import knowledge_graph as kg
@@ -48,12 +49,15 @@ from ..domain.geolocation.country_policy import (
     source_region_iso,
 )
 from ..services.city_catalog import CityCatalogError, load_city_index
+from ..services.city_labels import city_name_zh
+from ..services.city_name_localizer import ensure_chinese_names
 from ..services.city_reasoning import CityClueReasoner
 
 router = APIRouter(prefix="/geo", tags=["geo"])
 
 UPLOAD_CHUNK_BYTES = 1024 * 1024
 CITY_PUBLIC_LIMIT = 10
+_HAN_TEXT = re.compile(r"[\u3400-\u9fff]")
 _SOURCE_REGION_LABELS = {
     "CN": "中国大陆",
     "HK": "中国香港",
@@ -108,6 +112,83 @@ def _spool_upload(upload: UploadFile, destination: Path) -> int:
     return size
 
 
+def _has_han_text(value: object) -> bool:
+    return isinstance(value, str) and bool(_HAN_TEXT.search(value))
+
+
+def _landmark_clue(landmark: dict) -> dict | None:
+    """把视觉模型识别到的地标转成可展示的线索，避免无文字照片线索为空。"""
+    label = str(landmark.get("label") or "").strip()
+    raw_value = str(landmark.get("value") or "").strip()
+    display = label or raw_value
+    if not display:
+        return None
+    margin = landmark.get("margin")
+    confidence = 0.55
+    if isinstance(margin, (int, float)) and not isinstance(margin, bool):
+        confidence = max(0.35, min(0.95, 0.5 + float(margin)))
+    return {
+        "dimension": "landmark",
+        "value": display,
+        "confidence": round(confidence, 4),
+        "evidence": f"视觉模型识别到地标：{display}",
+        "source": "model",
+        "extra": {
+            "origin_source": "model",
+            "landmark_value": raw_value,
+            "country_iso": landmark.get("country_iso"),
+            "city": landmark.get("city"),
+            "city_zh": landmark.get("city_zh"),
+            "raw_cosine": landmark.get("raw_cosine"),
+            "margin": margin,
+        },
+    }
+
+
+_WATER_SCENE_VALUES = frozenset(
+    {"lake", "river", "sea_ocean", "canal", "pond_fountain"}
+)
+
+
+def _scene_water_clue(scene: object) -> dict | None:
+    """把全图场景模型判定出的水体转成观察线索，弥补颜色分析器看不到水的缺陷。"""
+    if not isinstance(scene, dict) or not scene.get("available"):
+        return None
+    for group in scene.get("scene_groups") or []:
+        if not isinstance(group, dict) or group.get("dimension") != "water":
+            continue
+        if group.get("uncertain"):
+            return None
+        candidates = group.get("candidates") or []
+        if not candidates:
+            return None
+        best = candidates[0]
+        value = str(best.get("value") or "").strip()
+        if value not in _WATER_SCENE_VALUES:
+            return None
+        label = str(best.get("label") or value).strip()
+        margin = group.get("margin")
+        confidence = 0.55
+        if isinstance(margin, (int, float)) and not isinstance(margin, bool):
+            confidence = max(0.35, min(0.9, 0.5 + float(margin)))
+        return {
+            "dimension": "waterbody",
+            "value": value,
+            "confidence": round(confidence, 4),
+            "evidence": f"场景模型判断画面中有水体：{label}",
+            "source": "model",
+            "extra": {
+                "origin_source": "model",
+                "scene_value": value,
+                "raw_cosine": best.get("raw_cosine"),
+                "margin": margin,
+                "display_only": True,
+                "affects_ranking": False,
+            },
+        }
+    return None
+
+
 @router.post("/upload", response_model=UploadResponse, status_code=201)
 def upload_image(
     image: UploadFile = File(..., description="Image file (png/jpg/jpeg/gif/webp)"),
@@ -138,7 +219,25 @@ def upload_image(
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"AI analysis failed: {exc}") from exc
 
-        evidence = StreetClipGateway(settings).rank_image(destination)
+        gateway = StreetClipGateway(settings)
+        evidence = gateway.rank_image(destination)
+        if evidence is not None:
+            landmark = gateway.detect_landmark(destination)
+            if landmark is not None:
+                evidence = {**evidence, "landmark": landmark}
+                landmark_clue = _landmark_clue(landmark)
+                if landmark_clue and all(
+                    clue.get("value") != landmark_clue["value"] for clue in clues
+                ):
+                    clues = [*clues, landmark_clue]
+        if settings.streetclip_enabled:
+            water_clue = _scene_water_clue(
+                gateway.describe_region(clean_image(destination))
+            )
+            if water_clue and all(
+                clue.get("dimension") != "waterbody" for clue in clues
+            ):
+                clues = [*clues, water_clue]
         chat.prepare_initial(clues, evidence)
         with geo.transaction():
             geo_session = geo.create(str(destination), filename, user_id=None)
@@ -382,7 +481,31 @@ def list_cities(
             if current is None or _city_row_order(normalized) < _city_row_order(current):
                 rows_by_id[city_id] = normalized
 
-    city_scores = sorted(rows_by_id.values(), key=_city_row_order)[:CITY_PUBLIC_LIMIT]
+    ordered_cities = sorted(rows_by_id.values(), key=_city_row_order)
+    # 城市候选一律展示中文名：先查离线中文库，缺失的再交给大模型批量补译。
+    for row in ordered_cities:
+        if _has_han_text(row.get("name_zh")):
+            continue
+        offline_zh = city_name_zh(
+            str(row.get("city_id") or ""), str(row.get("name") or "")
+        )
+        if _has_han_text(offline_zh):
+            row["name_zh"] = offline_zh
+    # 补译窗口取两倍上限，尽量避免因缺中文名而丢掉排名靠前的候选。
+    ensure_chinese_names(
+        [
+            row
+            for row in ordered_cities[: CITY_PUBLIC_LIMIT * 2]
+            if not _has_han_text(row.get("name_zh"))
+        ]
+    )
+    chinese_cities = [row for row in ordered_cities if _has_han_text(row.get("name_zh"))]
+    if chinese_cities:
+        city_scores = chinese_cities[:CITY_PUBLIC_LIMIT]
+    else:
+        # 极端情况下没有任何中文名可用，保留原名并再尝试一次批量翻译。
+        city_scores = ordered_cities[:CITY_PUBLIC_LIMIT]
+        ensure_chinese_names(city_scores)
     if city_scores:
         status = "ok"
     elif successful_sources or empty_sources:

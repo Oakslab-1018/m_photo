@@ -107,6 +107,7 @@ class Settings:
     batch_processor_chunk: int = DEFAULT_BATCH_PROCESSOR_CHUNK
     cache_embeddings: bool = True
     inference_semaphore_enabled: bool = True
+    multiview_enabled: bool = True
     city_limit_per_country: int = DEFAULT_CITY_LIMIT_PER_COUNTRY
     city_prompt_chunk: int = DEFAULT_CITY_PROMPT_CHUNK
     reference_index_path: Path | None = None
@@ -164,6 +165,9 @@ class Settings:
         cache_raw = get("STREETCLIP_CACHE_EMBEDDINGS")
         cache_embeddings = cache_raw is None or cache_raw.lower() not in {"0", "false", "no", "off"}
 
+        multiview_raw = get("STREETCLIP_MULTIVIEW")
+        multiview_enabled = multiview_raw is None or multiview_raw.lower() not in {"0", "false", "no", "off"}
+
         batch_max_size = _positive_int(
             get("STREETCLIP_BATCH_MAX_SIZE"),
             "STREETCLIP_BATCH_MAX_SIZE",
@@ -200,6 +204,7 @@ class Settings:
             batch_processor_chunk=batch_processor_chunk,
             cache_embeddings=cache_embeddings,
             inference_semaphore_enabled=True,
+            multiview_enabled=multiview_enabled,
             city_limit_per_country=_positive_int(
                 get("STREETCLIP_CITY_LIMIT_PER_COUNTRY"),
                 "STREETCLIP_CITY_LIMIT_PER_COUNTRY",

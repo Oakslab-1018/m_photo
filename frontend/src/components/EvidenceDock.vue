@@ -1,11 +1,10 @@
 <script setup lang="ts">
 import { computed, type Ref } from 'vue'
 import { AnimatePresence, motion, useReducedMotion } from 'motion-v'
-import CandidatePanel from '@/components/CandidatePanel.vue'
 import ClueList from '@/components/ClueList.vue'
 import UploadPanel from '@/components/UploadPanel.vue'
 import type { Clue, Point } from '@/types'
-import type { CandidatePanelBindings, EvidenceTab } from '@/components/uiTypes'
+import type { EvidenceTab } from '@/components/uiTypes'
 
 const props = defineProps<{
   visible: boolean
@@ -25,9 +24,6 @@ const props = defineProps<{
   selectedFileName: string | null
   hasSession: boolean
   hasLocalPreview: boolean
-  candidates: CandidatePanelBindings
-  guidedActive: boolean
-  guidedCountryAllowed: boolean
   mobileTab: EvidenceTab
   rootRef: Ref<HTMLElement | null>
   dialogRef: Ref<HTMLElement | null>
@@ -143,10 +139,9 @@ const enterEase = { duration: 0.24, ease: [0.2, 0.7, 0.2, 1] as const }
         </div>
       </header>
 
-      <div v-if="isMobile" class="evidence-mobile-tabs" role="tablist" aria-label="照片、线索与参考">
+      <div v-if="isMobile" class="evidence-mobile-tabs" role="tablist" aria-label="照片与线索">
         <button type="button" role="tab" :aria-selected="mobileTab === 'photo'" :class="{ active: mobileTab === 'photo' }" @click="emit('open-tab', 'photo')">照片</button>
         <button type="button" role="tab" :aria-selected="mobileTab === 'clues'" :class="{ active: mobileTab === 'clues' }" @click="emit('open-tab', 'clues')">线索 <span>{{ clueCount }}</span></button>
-        <button type="button" role="tab" :aria-selected="mobileTab === 'references'" :class="{ active: mobileTab === 'references' }" @click="emit('open-tab', 'references')">参考</button>
       </div>
 
       <div class="evidence-scroll">
@@ -210,23 +205,6 @@ const enterEase = { duration: 0.24, ease: [0.2, 0.7, 0.2, 1] as const }
             :loading="uploading"
             :recent-clue-keys="recentClueKeys"
             @locate-clue="emit('locate-clue', $event)"
-          />
-        </section>
-
-        <section v-if="!isMobile || mobileTab === 'references'" class="evidence-section evidence-section--references">
-          <div class="dock-section-heading">
-            <div>
-              <span class="section-kicker">REFERENCES</span>
-              <h3>参考街景</h3>
-            </div>
-            <span class="dock-muted">仅供参考</span>
-          </div>
-          <CandidatePanel
-            v-bind="candidates"
-            surface="references"
-            embedded
-            :guided-mode="guidedActive"
-            :guided-country-allowed="guidedCountryAllowed"
           />
         </section>
       </div>

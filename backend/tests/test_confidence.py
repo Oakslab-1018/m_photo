@@ -276,8 +276,8 @@ def test_guided_high_is_prediction_requires_explicit_confirmation(settings, monk
     assert guided["dialogue"]["pending_question"] is None
     assert guided["action"]["payload"]["requires_explicit_confirmation"] is True
     assert "日语" in guided["action"]["message"]
-    assert "你可以直接确认" in guided["action"]["message"]
-    assert guided["action"]["payload"]["evidence_rationale"] == "可信线索：日语"
+    assert "不是已确认地点" not in guided["action"]["message"]
+    assert guided["action"]["payload"]["evidence_rationale"].startswith("出现日语文字")
     target_iso = guided["action"]["payload"]["iso"]
 
     confirmed = _guided_event(client, session_id, guided, {
@@ -610,8 +610,8 @@ def test_high_rationale_uses_catalog_country_label_for_place_name(settings, monk
     )
     guided = client.post(f"/api/geo/{body['session_id']}/dialogue/start").json()
     assert guided["confidence"]["tier"] == "high"
-    assert "可信线索：法国" in guided["action"]["message"]
-    assert "可信线索：FR" not in guided["action"]["message"]
+    assert "地名「法国」" in guided["action"]["message"]
+    assert "FR" not in guided["action"]["message"]
 
 def test_rejected_guided_user_clue_is_visible_but_not_scored(settings, monkeypatch) -> None:
     client, body = _upload_with_margin(
