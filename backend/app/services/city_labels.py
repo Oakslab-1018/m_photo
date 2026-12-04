@@ -23,6 +23,8 @@ _HAN = re.compile(r"[\u3400-\u9fff]")
 _POSITIVE_ID = re.compile(r"^[1-9][0-9]*$")
 _LEGACY_PLACEHOLDER = "中文名待补充"
 _UNNAMED_CITY = "未命名城市"
+# Model-produced labels for this process only; never persisted.
+_RUNTIME_NAMES: dict[str, str] = {}
 
 
 def _usable_name(value: object) -> str:
@@ -97,7 +99,20 @@ def city_name_zh(city_id: str | int, original: str = "") -> str:
     label = _names().get(canonical_id) if canonical_id is not None else None
     if label:
         return label
-    return _usable_name(original) or _UNNAMED_CITY
+    source = _usable_name(original)
+    runtime = _RUNTIME_NAMES.get(source.casefold()) if source else None
+    if runtime:
+        return runtime
+    return source or _UNNAMED_CITY
+
+
+def remember_city_name_zh(original: object, localized: object) -> None:
+    """Cache a runtime-produced Chinese label for this process (display only)."""
+
+    source = _usable_name(original)
+    label = _usable_name(localized)
+    if source and label and _HAN.search(label):
+        _RUNTIME_NAMES[source.casefold()] = label
 
 
 def city_ids_for_name_zh(value: object) -> tuple[str, ...]:
@@ -117,4 +132,5 @@ def city_ids_for_name_zh(value: object) -> tuple[str, ...]:
 __all__ = [
     "city_ids_for_name_zh",
     "city_name_zh",
+    "remember_city_name_zh",
 ]

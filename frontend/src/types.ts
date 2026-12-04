@@ -33,27 +33,6 @@ export interface ChatMessage {
   meta?: Record<string, unknown> | null
 }
 
-export interface ReferenceMatch {
-  reference_id: string
-  iso: string
-  region: string
-  place: string
-  viewpoint?: string
-  city?: string
-  city_id?: string
-  lat?: number
-  lng?: number
-  raw_cosine: number
-}
-
-export interface ReferenceRegion {
-  iso: string
-  region: string
-  raw_cosine: number
-  prototype_count: number
-  support: number
-}
-
 export type CityScoreType =
   | 'city_text_cosine'
   | 'city_reference_hybrid'
@@ -169,10 +148,6 @@ export interface CountryScore {
   score_type?: string
   /** Optional opaque fusion diagnostics; shape owned by the backend contract. */
   fusion?: Record<string, unknown>
-  /** Metadata-only labeled-reference diagnostics; never photo GPS. */
-  reference_matches?: ReferenceMatch[]
-  reference_regions?: ReferenceRegion[]
-  reference_cosine?: number | null
   matched_clues?: MatchedClue[] | null
   lat: number
   lng: number
@@ -434,6 +409,16 @@ export interface RegionModelStatus {
 
 export type RegionDedupe = 'new' | 'duplicate_region' | 'duplicate_request' | 'no_new_evidence'
 
+export interface RegionLandmark {
+  label: string
+  place?: string | null
+  image_url?: string | null
+  /** 完整图片坐标系下归一化的轮廓点，用于在照片上单独描边。 */
+  contour: number[][]
+  bbox_norm?: RegionBBox | null
+  coverage?: number | null
+}
+
 export interface RegionReport {
   id: string
   purpose: AnalyzePurpose
@@ -449,6 +434,7 @@ export interface RegionReport {
   question_suggestions: RegionQuestion[]
   summary: string
   dedupe: RegionDedupe
+  landmark?: RegionLandmark | null
 }
 
 export interface CropInfo extends Point {
@@ -493,6 +479,8 @@ export interface GuidedTargetRef {
 /** Catalog-backed location target. IDs are authoritative and never inferred by the UI. */
 export interface LocationTarget extends GuidedTargetRef {
   label: string
+  /** 城市候选的中文译名，展示优先于原名。 */
+  name_zh?: string | null
   country_iso: string
   source_iso?: string | null
   admin1_id?: string | null
@@ -647,6 +635,7 @@ export interface GuidedEventReceipt {
   event_id: string
   status: string
   summary?: string | null
+  mood?: 'happy' | 'sad' | 'think' | 'neutral' | null
 }
 
 /** UI-only adoption request. Observation text is resolved from stored reports and never sent. */

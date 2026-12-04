@@ -236,6 +236,8 @@ class GuidedLocationTarget(BaseModel):
     level: GuidedLocationLevel
     id: str = Field(min_length=1, max_length=120)
     label: str = Field(min_length=1, max_length=200)
+    # 城市候选的中文译名（离线词表或 LLM 批量翻译），仅用于展示。
+    name_zh: str | None = None
     country_iso: str = Field(min_length=2, max_length=2)
     source_iso: str | None = Field(default=None, min_length=2, max_length=2)
     admin1_id: str | None = Field(default=None, max_length=120)
@@ -468,6 +470,7 @@ class GuidedReceiptModel(BaseModel):
     event_id: str
     status: Literal["applied", "unchanged", "unrecognized"]
     summary: str
+    mood: Literal["happy", "sad", "think", "neutral"] | None = None
 
     model_config = {"extra": "forbid"}
 
@@ -730,6 +733,15 @@ class RegionModelModel(BaseModel):
     ranking_note: str | None = None
 
 
+class RegionLandmarkModel(BaseModel):
+    label: str
+    place: str | None = None
+    image_url: str | None = None
+    contour: list[list[float]] = Field(default_factory=list)
+    bbox_norm: RegionBBoxModel | None = None
+    coverage: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+
+
 class RegionReportModel(BaseModel):
     id: str
     purpose: Literal["auto", "ocr", "scene"]
@@ -745,6 +757,7 @@ class RegionReportModel(BaseModel):
     question_suggestions: list[RegionQuestionModel] = Field(default_factory=list)
     summary: str
     dedupe: Literal["new", "duplicate_region", "duplicate_request", "no_new_evidence"]
+    landmark: RegionLandmarkModel | None = None
 
     @model_validator(mode="after")
     def _validate_bbox_length(self) -> "RegionReportModel":

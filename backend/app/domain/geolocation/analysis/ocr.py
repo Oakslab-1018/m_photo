@@ -329,6 +329,99 @@ def _normalize_bbox(box: Any) -> List[List[float]]:
     return points if area > 1e-6 else []
 
 
+#: Hangul syllables + Jamo blocks. PP-OCRv5's ``ch`` recognition model does not
+#: cover these, so Korean signage is silently dropped (or misread as Latin).
+_HANGUL_RE = re.compile(r"[\uac00-\ud7af\u1100-\u11ff]")
+
+#: Recognition language used for the Hangul fallback pass.
+KOREAN_REC_LANG = "korean"
+
+
+def _bbox_bounds(bbox: Any) -> tuple[float, float, float, float] | None:
+    """Return (min_x, min_y, max_x, max_y) for a quad bbox, else ``None``."""
+    try:
+        xs = [float(point[0]) for point in bbox]
+        ys = [float(point[1]) for point in bbox]
+    except (TypeError, IndexError, ValueError):
+        return None
+    if not xs or not ys:
+        return None
+    if not all(math.isfinite(value) for value in (*xs, *ys)):
+        return None
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _box_iou(
+    first: tuple[float, float, float, float],
+    second: tuple[float, float, float, float],
+) -> float:
+    """Intersection-over-union of two axis-aligned boxes."""
+    left = max(first[0], second[0])
+    top = max(first[1], second[1])
+    right = min(first[2], second[2])
+    bottom = min(first[3], second[3])
+    if right <= left or bottom <= top:
+        return 0.0
+    intersection = (right - left) * (bottom - top)
+    first_area = max(0.0, (first[2] - first[0]) * (first[3] - first[1]))
+    second_area = max(0.0, (second[2] - second[0]) * (second[3] - second[1]))
+    union = first_area + second_area - intersection
+    return intersection / union if union > 0 else 0.0
+
+
+def merge_hangul_lines(
+    primary: Sequence[OCRLine],
+    secondary: Sequence[OCRLine],
+    *,
+    replace_overlap: float = 0.3,
+    duplicate_overlap: float = 0.5,
+) -> List[OCRLine]:
+    """Overlay Hangul-bearing lines from a Korean recognition pass.
+
+    The Chinese recognition model has no Hangul dictionary, so Korean text is
+    either dropped or hallucinated as Latin letters. Lines from the Korean pass
+    that actually contain Hangul replace the overlapping (mis-read) primary
+    line; everything else is kept untouched.
+    """
+    korean_lines = [line for line in secondary if _HANGUL_RE.search(line.text)]
+    if not korean_lines:
+        return list(primary)
+
+    kept: List[OCRLine] = []
+    for line in primary:
+        bounds = _bbox_bounds(line.bbox)
+        if bounds is None or _HANGUL_RE.search(line.text):
+            kept.append(line)
+            continue
+        overlaps_korean = False
+        for korean in korean_lines:
+            korean_bounds = _bbox_bounds(korean.bbox)
+            if korean_bounds is None:
+                continue
+            if _box_iou(bounds, korean_bounds) >= replace_overlap:
+                overlaps_korean = True
+                break
+        if not overlaps_korean:
+            kept.append(line)
+
+    for korean in korean_lines:
+        korean_bounds = _bbox_bounds(korean.bbox)
+        already_covered = False
+        if korean_bounds is not None:
+            for line in kept:
+                if not _HANGUL_RE.search(line.text):
+                    continue
+                line_bounds = _bbox_bounds(line.bbox)
+                if line_bounds is None:
+                    continue
+                if _box_iou(korean_bounds, line_bounds) >= duplicate_overlap:
+                    already_covered = True
+                    break
+        if not already_covered:
+            kept.append(korean)
+    return kept
+
+
 def _parse_ocr_records(
     records: Any,
     *,
@@ -411,6 +504,7 @@ class RapidOCREngine:
         cpu_intra_op_threads: int = DEFAULT_OCR_CPU_INTRA_OP_THREADS,
         cpu_inter_op_threads: int = DEFAULT_OCR_CPU_INTER_OP_THREADS,
         loader: Callable[..., Any] | None = None,
+        secondary_rec_lang: str | None = KOREAN_REC_LANG,
     ) -> None:
         self.model_type = normalize_ocr_model_type(model_type)
         self.model_dir = str(model_dir) if model_dir else None
@@ -422,6 +516,17 @@ class RapidOCREngine:
         self.cpu_intra_op_threads = max(1, int(cpu_intra_op_threads))
         self.cpu_inter_op_threads = max(1, int(cpu_inter_op_threads))
         self._loader = loader
+        # The PP-OCRv5 "ch" recognizer has no Hangul dictionary. A second
+        # recognition pass in Korean recovers Hangul signage; it is skipped
+        # when the caller supplies a custom rec model or a loader (tests).
+        self._secondary_lang = (
+            secondary_rec_lang
+            if secondary_rec_lang and loader is None and not self.rec_model_path
+            else None
+        )
+        self._secondary_engine: Any | None = None
+        self._secondary_failed = False
+        self._secondary_lock = threading.Lock()
         self._engine: Any | None = None
         self._lock = threading.Lock()
         self._execution_providers: Dict[str, List[str]] = {}
@@ -460,7 +565,7 @@ class RapidOCREngine:
             "runtime": dict(self._runtime),
         }
 
-    def _build_params(self) -> Dict[str, Any]:
+    def _build_params(self, rec_lang: str = "ch") -> Dict[str, Any]:
         try:
             from rapidocr import EngineType, ModelType, OCRVersion
         except Exception:  # pragma: no cover - only hit when injectable
@@ -478,6 +583,11 @@ class RapidOCREngine:
                 "PP-OCRv5",
                 self.model_type,
             )
+
+        if rec_lang == "ch":
+            rec_model_type: Any = model_type
+        else:
+            rec_model_type = ModelType.MOBILE if ModelType is not None else "mobile"
 
         params: Dict[str, Any] = {
             "Global.text_score": self.min_text_score,
@@ -497,8 +607,9 @@ class RapidOCREngine:
             "Cls.model_type": model_type,
             "Rec.engine_type": engine_type,
             "Rec.ocr_version": version,
-            "Rec.lang_type": "ch",
-            "Rec.model_type": model_type,
+            "Rec.lang_type": rec_lang,
+            # PP-OCRv5 only ships mobile weights for non-Chinese languages.
+            "Rec.model_type": rec_model_type,
         }
         if self.device == "cuda":
             params.update(
@@ -622,12 +733,43 @@ class RapidOCREngine:
 
     def recognize(self, image_path: str | Path) -> List[OCRLine]:
         engine = self.load()
+        secondary = self._create_secondary_engine()
         with self._lock:
             try:
                 output = engine(str(image_path))
             except Exception as exc:
                 raise _InferenceFailed(f"rapidocr inference failed: {exc}") from exc
-            return self._parse_output(output)
+            lines = self._parse_output(output)
+            # 文字检测阶段与语言无关：主识别没找到任何文字行时，韩文
+            # 二次识别也不可能命中，跳过第二次 det+rec 以省去一半耗时。
+            if secondary is None or not lines:
+                return lines
+            try:
+                extra = self._parse_output(secondary(str(image_path)))
+            except Exception as exc:  # pragma: no cover - depends on model download
+                logger.warning("korean OCR pass failed: %s", exc)
+                return lines
+        return merge_hangul_lines(lines, extra)
+
+    def _create_secondary_engine(self) -> Any | None:
+        """Build the Hangul recognition pass, or ``None`` when unavailable."""
+        if not self._secondary_lang or self._secondary_failed:
+            return None
+        if self._secondary_engine is not None:
+            return self._secondary_engine
+        with self._secondary_lock:
+            if self._secondary_engine is not None or self._secondary_failed:
+                return self._secondary_engine
+            try:
+                from rapidocr import RapidOCR as runtime
+
+                engine = runtime(params=self._build_params(self._secondary_lang))
+                _force_real_session_load(engine)
+                self._secondary_engine = engine
+            except Exception as exc:  # pragma: no cover - depends on model download
+                logger.warning("korean OCR pass unavailable: %s", exc)
+                self._secondary_failed = True
+            return self._secondary_engine
 
 
 class RemoteOCREngine:

@@ -35,6 +35,7 @@ from .config import (
     Settings,
 )
 from .predictor import (
+    LandmarkAnalysisUnavailableError,
     Predictor,
     PredictorUnavailableError,
     SceneAnalysisUnavailableError,
@@ -55,6 +56,7 @@ from .schema import (
     ImageValidationError,
     InvalidCountryError,
     build_city_prediction,
+    build_landmark_analysis,
     build_scene_analysis,
     compute_image_sha256,
     decode_image_bytes,
@@ -557,6 +559,53 @@ class StreetClipService:
         except (TypeError, ValueError) as exc:
             raise SceneAnalysisUnavailableError(
                 f"scene analysis returned invalid bounded results: {exc}"
+            ) from exc
+
+    def predict_landmarks(self, payload: bytes) -> dict[str, Any]:
+        """Run the fixed zero-shot landmark vocabulary on one image.
+
+        The image is validated and decoded once, embedded once under the shared
+        prediction lock, then scored against the cached landmark prototypes.
+        Cosines are similarities, never probabilities, and an empty candidate
+        list is a valid answer.
+        """
+        validate_image_bytes(payload, max_bytes=self.settings.max_upload_bytes)
+        if self._predictor is None or not self._predictor.ready:
+            raise LandmarkAnalysisUnavailableError(
+                "landmark analysis requires a loaded StreetCLIP model"
+            )
+
+        encode_image = getattr(self._predictor, "encode_image", None)
+        landmark_text_scores = getattr(self._predictor, "landmark_text_scores", None)
+        if not callable(encode_image) or not callable(landmark_text_scores):
+            raise LandmarkAnalysisUnavailableError(
+                "landmark analysis capability is not available for this predictor"
+            )
+
+        image = decode_image_bytes(payload)
+        try:
+            with self._predict_lock:
+                vector = encode_image(image)
+                scores = landmark_text_scores(vector)
+        except LandmarkAnalysisUnavailableError:
+            raise
+        except PredictorUnavailableError as exc:
+            raise LandmarkAnalysisUnavailableError(
+                f"landmark analysis failed: {exc}"
+            ) from exc
+        except Exception as exc:  # pragma: no cover - delegated capability boundary
+            raise LandmarkAnalysisUnavailableError(
+                f"landmark analysis failed: {type(exc).__name__}"
+            ) from exc
+
+        try:
+            return build_landmark_analysis(
+                image_sha256=compute_image_sha256(payload),
+                landmark_scores=scores,
+            ).as_dict()
+        except (TypeError, ValueError) as exc:
+            raise LandmarkAnalysisUnavailableError(
+                f"landmark analysis returned invalid bounded results: {exc}"
             ) from exc
 
     def city_scene_scores(

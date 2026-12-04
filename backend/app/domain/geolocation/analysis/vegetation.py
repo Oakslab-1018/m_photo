@@ -39,9 +39,9 @@ class VegetationAnalyzer(BaseAnalyzer):
             confidence = 0.5
             evidence = "深绿湿润色调，可能为热带雨林"
         else:
-            value = "urban_sparse"
-            confidence = 0.3
-            evidence = "植被稀少，可能为城市建成区"
+            # 判断不出植被带时不产出线索：「植被稀少」既无法直观解释，
+            # 也不足以支持任何地点结论。
+            return []
 
         return [
             Clue(

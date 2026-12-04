@@ -52,6 +52,13 @@ VEGETATION_WEIGHT = 1.0
 BUILDING_WEIGHT = 1.0
 VEHICLE_WEIGHT = 0.8
 
+# `latin` 是文字体系（script）而不是具体语言：目录里 209/250 个国家都包含它，
+# 单凭它无法区分国家。若让 OCR 里大量英文招牌逐行计分，就会把所有拉丁字母
+# 国家推到同一满分并按 ISO 排序，出现“韩国照片先给出安道尔”的错误。
+# 因此 latin 仅用于地区提示展示，不参与国家排序；ko/ja/thai 等具体文字体系
+# 才是有区分度的排序证据。
+NON_DISCRIMINATIVE_LANGUAGES = frozenset({"latin"})
+
 DIMENSION_WEIGHTS = {
     "language": LANGUAGE_WEIGHT,
     "place_name": PLACE_NAME_WEIGHT,
@@ -598,6 +605,8 @@ class ReasoningEngine:
             gain_factor = 1.0
             provenance: Dict[str, Any] = {}
             if dim == "language":
+                if isinstance(value, str) and value in NON_DISCRIMINATIVE_LANGUAGES:
+                    continue
                 if isinstance(value, str) and value in country.get("languages_spoken", []):
                     matched_value = value
             elif dim == "driving_side":
@@ -718,6 +727,27 @@ class ReasoningEngine:
         if score <= 0:
             return None
 
+        # 同一文字体系的重复 OCR 行（例如 9 块韩文招牌）是同一类证据，不能
+        # 逐行累加放大；每种语言只保留最强的一条贡献，与融合排序的
+        # ModelAwareEngine._trusted_clues 去重口径保持一致。
+        best_language: Dict[str, int] = {}
+        for index, entry in enumerate(matched):
+            if entry["dimension"] != "language" or not entry.get("counted"):
+                continue
+            value = str(entry["value"])
+            best = best_language.get(value)
+            if best is None or entry["gain"] > matched[best]["gain"]:
+                if best is not None:
+                    score -= matched[best]["gain"]
+                    matched[best]["counted"] = False
+                best_language[value] = index
+            else:
+                score -= entry["gain"]
+                entry["counted"] = False
+
+        if score <= 0:
+            return None
+
         return CountryScore(
             iso=iso,
             name=country["name"],
@@ -742,12 +772,16 @@ class ReasoningEngine:
         # TW/HK/MO exclusion removes only that member; canonical CN removes
         # the complete product country.
         scores = group_country_scores(raw_scores, self._country_by_iso)
-        # 归一化到 [0,1] 便于展示
+        # 归一化到 [0,1] 便于展示；分母必须是真正的最高分，否则目录顺序靠前
+        # 但分数较低的国家会让其他候选归一化后超过 1。
         if scores:
-            max_score = scores[0].score
+            max_score = max(item.score for item in scores)
             if max_score > 0:
                 for s in scores:
                     s.score = s.score / max_score
+        # 候选必须按分数降序返回：目录顺序（ISO 字母序）与证据强弱无关，
+        # 直接切片会让韩国照片先给出字母序靠前的国家。
+        scores.sort(key=lambda item: (-item.score, item.iso))
 
         return scores[:top_n]
 

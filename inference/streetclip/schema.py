@@ -28,6 +28,7 @@ from .scene import (
     SCENE_MAX_CANDIDATES,
     SCENE_UNCERTAIN_MARGIN_THRESHOLD,
 )
+from .landmarks import LANDMARK_MAX_CANDIDATES
 
 CITY_TEXT_ONLY_SCORE_TYPE = "city_text_cosine"
 CITY_HYBRID_SCORE_TYPE = "city_reference_hybrid"
@@ -35,14 +36,18 @@ CITY_STATUS_OK = "ok"
 CITY_STATUS_NO_CITIES = "no_cities"
 CITY_TOP_N = 10
 SCENE_STATUS_OK = "ok"
+LANDMARK_STATUS_OK = "ok"
 
 SceneDimension = Literal[
     "road",
     "building",
     "vegetation",
     "terrain",
+    "surface",
     "water",
     "vehicle",
+    "vegetation_type",
+    "utility",
 ]
 
 
@@ -120,11 +125,54 @@ class SceneAnalysisResponse(BaseModel):
         return self.model_dump(mode="json")
 
 
+class LandmarkCandidate(BaseModel):
+    """One curated famous landmark with a bounded image/text cosine."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    value: str = Field(min_length=1, max_length=64)
+    label: str = Field(min_length=1, max_length=64)
+    country_iso: str = Field(pattern=r"^[A-Z]{2}$")
+    city: str = Field(min_length=1, max_length=120)
+    city_zh: str = Field(min_length=1, max_length=120)
+    raw_cosine: float = Field(ge=-1.0, le=1.0, allow_inf_nan=False)
+
+
+class LandmarkAnalysisResponse(BaseModel):
+    """Strict public response for ``POST /predict-landmarks``.
+
+    ``generic_margin`` is the cosine gap to the best ordinary-scene prompt and
+    may be negative: a landmark claim weaker than a generic description is
+    reported honestly rather than clamped.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    model_revision: str = Field(default=MODEL_REVISION, min_length=1, max_length=128)
+    image_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    status: Literal["ok"] = LANDMARK_STATUS_OK
+    candidates: list[LandmarkCandidate] = Field(
+        default_factory=list,
+        max_length=LANDMARK_MAX_CANDIDATES,
+    )
+    margin: float = Field(ge=0.0, le=2.0, allow_inf_nan=False)
+    generic_margin: float = Field(ge=-2.0, le=2.0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def _validate_unique_values(self) -> "LandmarkAnalysisResponse":
+        values = [candidate.value for candidate in self.candidates]
+        if len(set(values)) != len(values):
+            raise ValueError("duplicate landmark candidates")
+        return self
+
+    def as_dict(self) -> dict[str, object]:
+        return self.model_dump(mode="json")
+
+
 @dataclass(frozen=True)
 class Ranking:
     iso: str
     raw_cosine: float
-
 
 @dataclass(frozen=True)
 class Prediction:
@@ -322,10 +370,67 @@ def build_scene_analysis(
     )
 
 
+def build_landmark_analysis(
+    *,
+    image_sha256: str,
+    landmark_scores: object,
+    model_revision: str = MODEL_REVISION,
+) -> LandmarkAnalysisResponse:
+    """Validate and normalize the bounded zero-shot landmark response.
+
+    Candidate order and the top1-top2 margin are recomputed from the supplied
+    cosines, so a predictor cannot return an inconsistent ranking. An empty
+    candidate list stays valid: "no famous landmark" must be representable.
+    """
+    if not isinstance(landmark_scores, dict):
+        raise ValueError("landmark scores must be a mapping")
+    raw_candidates = landmark_scores.get("candidates")
+    if not isinstance(raw_candidates, (list, tuple)):
+        raise ValueError("landmark candidates must be a sequence")
+    if len(raw_candidates) > LANDMARK_MAX_CANDIDATES:
+        raise ValueError("too many landmark candidates")
+    candidates: list[LandmarkCandidate] = []
+    seen: set[str] = set()
+    for raw in raw_candidates:
+        if not isinstance(raw, dict):
+            raise ValueError("invalid landmark candidate")
+        candidate = LandmarkCandidate(
+            value=raw.get("value"),
+            label=raw.get("label"),
+            country_iso=str(raw.get("country_iso") or "").upper(),
+            city=raw.get("city"),
+            city_zh=raw.get("city_zh"),
+            raw_cosine=_finite_cosine(
+                raw.get("raw_cosine"), label="landmark raw_cosine"
+            ),
+        )
+        if candidate.value in seen:
+            raise ValueError(f"duplicate landmark candidate: {candidate.value}")
+        seen.add(candidate.value)
+        candidates.append(candidate)
+    candidates.sort(key=lambda item: (-item.raw_cosine, item.value))
+    margin = (
+        candidates[0].raw_cosine - candidates[1].raw_cosine
+        if len(candidates) >= 2
+        else 0.0
+    )
+    generic_margin = _finite_cosine(
+        landmark_scores.get("generic_margin"),
+        label="landmark generic_margin",
+    )
+    return LandmarkAnalysisResponse(
+        model_revision=model_revision,
+        image_sha256=image_sha256,
+        status=LANDMARK_STATUS_OK,
+        candidates=candidates,
+        margin=min(2.0, max(0.0, float(margin))),
+        generic_margin=min(2.0, max(-2.0, float(generic_margin))),
+    )
+
+
 def _bounded_unit(value: float) -> float:
     """Clamp a cosine-like similarity into the [0, 1] fusion range."""
     return min(1.0, max(0.0, float(value)))
-
 
 def build_prediction(
     *,

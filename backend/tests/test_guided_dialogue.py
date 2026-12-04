@@ -449,6 +449,63 @@ def test_duplicate_event_id_replays_receipt_and_stale_revision_conflicts(api):
     assert stale.status_code == 409
 
 
+def test_help_request_returns_hint_instead_of_duplicate_notice(api):
+    client, _, _ = api
+    session_id = upload(client)
+    body = start(client, session_id)
+    payload = {
+        "type": "free_text",
+        "event_id": "help-hint-1",
+        "expected_revision": body["dialogue"]["revision"],
+        "text": "帮我看看还有什么线索",
+    }
+    first = event(client, session_id, payload)
+    assert first.status_code == 200, first.text
+    receipt = first.json()["receipt"]
+    assert receipt["status"] == "unrecognized"
+    assert "线索" in receipt["summary"]
+
+    # 重复同一句话应继续给提示，而不是回复「该文字线索已存在」。
+    second = event(
+        client,
+        session_id,
+        {
+            "type": "free_text",
+            "event_id": "help-hint-2",
+            "expected_revision": first.json()["dialogue"]["revision"],
+            "text": "帮我看看还有什么线索",
+        },
+    )
+    assert second.status_code == 200, second.text
+    assert second.json()["receipt"]["status"] == "unrecognized"
+
+
+def test_place_claim_is_not_reviewed_as_signage_observation(api):
+    client, _, _ = api
+    session_id = upload(client)
+    body = start(client, session_id)
+    response = event(
+        client,
+        session_id,
+        {
+            "type": "free_text",
+            "event_id": "place-claim-1",
+            "expected_revision": body["dialogue"]["revision"],
+            "text": "看起来像中国云南",
+        },
+    )
+    assert response.status_code == 200, response.text
+    dialogue = response.json()["dialogue"]
+    clues = dialogue["clues"]
+    # 用户口述的地名不是画面里的招牌文字，不能弹出"照片里出现了…"的核对。
+    assert not [item for item in clues if item["dimension"] == "signage"]
+    place = [item["value"] for item in clues if item["dimension"] == "place_name"]
+    assert place == ["中国云南"]
+    question = dialogue.get("pending_question") or {}
+    assert question.get("dimension") != "signage"
+    assert "中国云南" not in str(question.get("message") or "")
+
+
 def test_free_text_proposes_city_outside_national_top10_without_confirming(api):
     client, settings, _ = api
     session_id = upload(client)
@@ -820,6 +877,131 @@ def test_review_question_uses_natural_chinese_labels(api, monkeypatch):
     assert "您觉得准确吗" in question["message"]
     assert "generic" not in question["message"]
     assert "building" not in question["message"]
+
+
+def test_one_language_confirmation_clears_repeated_korean_clues(api, monkeypatch):
+    """同一文字体系的多条 OCR 线索只追问一次，确认后一并落定。"""
+    monkeypatch.setattr(PipelineService, "analyze", lambda self, path: [
+        {
+            "dimension": "language",
+            "value": "ko",
+            "confidence": 0.96 - index * 0.01,
+            "evidence": f"sign-{index}",
+            "source": "ocr",
+        }
+        for index in range(3)
+    ])
+    client, _, _ = api
+    session_id = upload(client)
+    body = start(client, session_id)
+    question = body["dialogue"]["pending_question"]
+    assert question is not None and question["kind"] == "review_clue"
+    assert question["dimension"] == "language"
+    pending_language = [
+        clue for clue in body["dialogue"]["clues"]
+        if clue["dimension"] == "language" and clue["status"] == "pending"
+    ]
+    assert len(pending_language) == 3
+
+    confirmed = event(client, session_id, {
+        "type": "confirm_clue",
+        "event_id": "confirm-korean-once",
+        "expected_revision": body["dialogue"]["revision"],
+        "question_id": question["id"],
+        "clue_id": question["clue_id"],
+    })
+    assert confirmed.status_code == 200, confirmed.text
+    answered = confirmed.json()
+    language_clues = [
+        clue for clue in answered["dialogue"]["clues"] if clue["dimension"] == "language"
+    ]
+    assert language_clues and all(clue["status"] == "confirmed" for clue in language_clues)
+    next_question = answered["dialogue"]["pending_question"]
+    assert not (isinstance(next_question, dict) and next_question.get("dimension") == "language")
+
+    reloaded = client.get(f"/api/geo/{session_id}/dialogue")
+    assert reloaded.status_code == 200, reloaded.text
+    reloaded_question = reloaded.json()["dialogue"]["pending_question"]
+    assert not (
+        isinstance(reloaded_question, dict) and reloaded_question.get("dimension") == "language"
+    )
+
+
+def test_latin_script_clues_are_not_asked_for_review(api, monkeypatch):
+    """latin 只是文字体系（209/250 国家通用），没有区分度，不应追问。"""
+    monkeypatch.setattr(PipelineService, "analyze", lambda self, path: [
+        {
+            "dimension": "language",
+            "value": "latin",
+            "confidence": 0.95,
+            "evidence": f"sign-{index}",
+            "source": "ocr",
+        }
+        for index in range(3)
+    ])
+    client, _, _ = api
+    session_id = upload(client)
+    body = start(client, session_id)
+    question = body["dialogue"]["pending_question"]
+    assert not (
+        isinstance(question, dict)
+        and question.get("kind") == "review_clue"
+        and question.get("dimension") == "language"
+    )
+    reloaded = client.get(f"/api/geo/{session_id}/dialogue")
+    assert reloaded.status_code == 200, reloaded.text
+    reloaded_question = reloaded.json()["dialogue"]["pending_question"]
+    assert not (
+        isinstance(reloaded_question, dict)
+        and reloaded_question.get("kind") == "review_clue"
+        and reloaded_question.get("dimension") == "language"
+    )
+
+
+def test_noise_signage_clues_are_not_asked_for_review(api, monkeypatch):
+    """楼层号、电话、价格、单字母等 OCR 碎片不出现；剩余招牌只整体问一次。"""
+    noise = ["3F", "12", "N", "011-822-1108", "19,800"]
+    meaningful = ["明洞", "BUFFET"]
+    monkeypatch.setattr(PipelineService, "analyze", lambda self, path: [
+        {
+            "dimension": "signage",
+            "value": value,
+            "confidence": 0.9,
+            "evidence": value,
+            "source": "ocr",
+        }
+        for value in noise + meaningful
+    ])
+    client, _, _ = api
+    session_id = upload(client)
+    body = start(client, session_id)
+
+    question = body["dialogue"]["pending_question"]
+    assert question is not None and question["kind"] == "review_clue"
+    assert question["dimension"] == "signage"
+    assert "2 条招牌文字" in question["message"]
+    for value in meaningful:
+        assert value in question["message"]
+    for value in noise:
+        assert value not in question["message"]
+
+    response = event(client, session_id, {
+        "type": "confirm_clue",
+        "event_id": "confirm-signage-once",
+        "expected_revision": body["dialogue"]["revision"],
+        "question_id": question["id"],
+        "clue_id": question["clue_id"],
+    })
+    assert response.status_code == 200, response.text
+    answered = response.json()
+    # 一次确认后所有招牌线索一起落定，不逐条重复追问。
+    assert all(item["status"] == "confirmed" for item in answered["dialogue"]["clues"])
+    public_values = {item["value"] for item in answered["dialogue"]["clues"]}
+    assert public_values == set(meaningful)
+    next_question = answered["dialogue"]["pending_question"]
+    assert not (
+        isinstance(next_question, dict) and next_question.get("dimension") == "signage"
+    )
 
 
 def test_rollback_when_strict_serialization_fails(api, monkeypatch):

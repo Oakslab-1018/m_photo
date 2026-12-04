@@ -20,6 +20,7 @@ from PIL import Image, ImageFilter, ImageOps, ImageStat
 
 from ..config import Settings
 from ..domain.geolocation.clue import DIM_LABELS, VALUE_LABELS
+from .landmark_cutout import outline_landmark
 from .model_gateway import MODEL_REVISION, StreetClipGateway
 from .pipeline import PipelineService
 
@@ -39,8 +40,11 @@ _SCENE_DIMENSION_LABELS = {
     "building": "建筑场景",
     "vegetation": "植被场景",
     "terrain": "地形场景",
+    "surface": "地表材质",
     "water": "水体场景",
     "vehicle": "车辆场景",
+    "vegetation_type": "植被类型",
+    "utility": "基础设施",
 }
 _SCENE_VALUE_LABELS = {
     "arterial_road": "主干道",
@@ -67,6 +71,12 @@ _SCENE_VALUE_LABELS = {
     "mountainous": "山地",
     "valley": "谷地",
     "coastal_lowland": "沿海低地",
+    "sand_desert": "沙地或沙漠",
+    "bare_rock": "裸露岩石",
+    "bare_soil": "裸土或泥地",
+    "grass_ground": "草地",
+    "snow_ice": "雪地或冰面",
+    "paved_ground": "铺装地面",
     "no_visible_water": "未见水体",
     "lake": "湖泊",
     "river": "河流",
@@ -79,7 +89,26 @@ _SCENE_VALUE_LABELS = {
     "buses": "公交车",
     "trucks": "卡车",
     "no_visible_vehicles": "未见车辆",
+    "palm_trees": "棕榈树",
+    "conifer_trees": "针叶树",
+    "broadleaf_trees": "阔叶树",
+    "bamboo": "竹林",
+    "cactus_scrub": "仙人掌或荒漠灌木",
+    "no_vegetation": "无植被",
+    "overhead_power_lines": "架空电线",
+    "wooden_utility_poles": "木质电线杆",
+    "concrete_utility_poles": "混凝土电线杆",
+    "no_visible_utility": "未见电线杆",
 }
+
+# 这些取值表达「画面里没有某类东西」，不属于发现到的场景特征。
+_NEGATIVE_SCENE_VALUES = frozenset({
+    "no_visible_water",
+    "no_visible_vehicles",
+    "sparse_green",
+    "no_vegetation",
+    "no_visible_utility",
+})
 
 
 @dataclass(frozen=True)
@@ -271,6 +300,48 @@ class RegionAnalysisService:
             scene_observations = _scene_observations(scene, plan)
             observations.extend(scene_observations)
 
+            landmark_line = None
+            landmark_info = None
+            if plan.purpose in {"auto", "scene"} and self.settings.streetclip_enabled:
+                landmark = self.gateway.detect_landmark(detail_path)
+                if (
+                    landmark is None
+                    and plan.context_bbox_px is not None
+                    and plan.context_bbox_px != plan.bbox_px
+                ):
+                    # 细长选区单独裁剪后缺少周边参照，零样本匹配容易失准；
+                    # 用带环境的上下文裁剪重试一次，提升地标识别成功率。
+                    context_crop = image.crop(plan.context_bbox_px)
+                    context_crop.info.clear()
+                    context_crop_path = temp / "landmark-context.png"
+                    context_crop.save(context_crop_path, format="PNG")
+                    landmark = self.gateway.detect_landmark(context_crop_path)
+                if landmark:
+                    country = str(landmark.get("country_name_zh") or "").strip()
+                    city = str(landmark.get("city_zh") or "").strip()
+                    place = f"{country}{city}" if city else country
+                    if place:
+                        landmark_line = (
+                            f"画面中的建筑像「{landmark.get('label')}」，"
+                            f"所以这个地方是「{place}」"
+                        )
+                        cutout = outline_landmark(
+                            detail,
+                            crop_box_px=plan.bbox_px,
+                            image_size=image.size,
+                            upload_dir=self.settings.upload_dir,
+                            media_url_prefix=self.settings.media_url_prefix,
+                            filename=f"{plan.region_id}.png",
+                        )
+                        landmark_info = {
+                            "label": str(landmark.get("label") or ""),
+                            "place": place,
+                            "image_url": (cutout or {}).get("image_url"),
+                            "contour": (cutout or {}).get("contour") or [],
+                            "bbox_norm": (cutout or {}).get("bbox_norm"),
+                            "coverage": (cutout or {}).get("coverage"),
+                        }
+
             crop_evidence = None
             rank_attempted = False
             rank_available = False
@@ -359,6 +430,7 @@ class RegionAnalysisService:
                 observations=observations,
                 clues=clues,
                 applied=applied,
+                landmark_line=landmark_line,
             )
             report = {
                 "id": plan.region_id,
@@ -385,6 +457,7 @@ class RegionAnalysisService:
                 "question_suggestions": questions,
                 "summary": summary,
                 "dedupe": "new" if applied else "no_new_evidence",
+                "landmark": landmark_info,
             }
             cacheable = _cacheable(
                 purpose=plan.purpose,
@@ -747,13 +820,20 @@ def _scene_observations(scene: dict[str, Any], plan: RegionPlan) -> list[dict[st
     for group_index, group in enumerate(scene.get("scene_groups") or []):
         dimension = str(group.get("dimension") or "")
         uncertain = bool(group.get("uncertain"))
-        for candidate_index, candidate in enumerate(group.get("candidates") or []):
+        # 每个维度只取模型排序第一的候选。第二名经常是同一维度里凑数的弱标签
+        # （例如没有水体的建筑照片，水体维度第二名会是「水池或喷泉」），
+        # 那不是画面里发现到的东西，不进入场景线索。
+        candidates = list(group.get("candidates") or [])[:1]
+        for candidate_index, candidate in enumerate(candidates):
             value = str(candidate.get("value") or "")
+            # 「未见水体」「未见车辆」「稀疏植被」描述的是画面里没有的东西，
+            # 不属于发现到的场景特征，不进入场景线索。
+            if value in _NEGATIVE_SCENE_VALUES:
+                continue
             raw_cosine = _bounded_float(candidate.get("raw_cosine"), -1.0, 1.0)
             label = _SCENE_VALUE_LABELS.get(value, _SCENE_DIMENSION_LABELS.get(dimension, "场景假设"))
             evidence = (
-                f"StreetCLIP 场景模型原始余弦 {raw_cosine:.4f}（不是地点概率，也不参与国家排序；"
-                "仅供参考复核）。"
+                f"StreetCLIP 场景模型原始余弦 {raw_cosine:.4f}（不是地点概率，也不参与国家排序）。"
             )
             observations.append({
                 "id": _observation_id("scene", plan.region_id, group_index * 10 + candidate_index, f"{dimension}:{value}"),
@@ -997,8 +1077,11 @@ def _summary(
     observations: list[dict[str, Any]],
     clues: list[dict[str, Any]],
     applied: bool,
+    landmark_line: str | None = None,
 ) -> str:
     parts: list[str] = []
+    if landmark_line:
+        parts.append(landmark_line)
     ocr_texts = [
         str(item.get("text") or "").strip()
         for item in observations
@@ -1008,37 +1091,75 @@ def _summary(
         if ocr_texts:
             samples = "、".join(f"「{text[:20]}」" for text in ocr_texts[:3])
             parts.append(f"识别到 {len(ocr_texts)} 行文字：{samples}")
-        else:
-            parts.append("OCR 已运行，但该区域没有识别到可用文字")
     elif ocr_status["enabled"]:
         parts.append(f"OCR 当前不可用（{ocr_status['state']}），未产生文字识别结果")
     else:
         parts.append("OCR 未启用，未产生文字识别结果")
 
-    # 语言 → 直接地理含义，例如“出现韩文，重点考虑韩国”
+    # 语言 → 直接地理含义，例如“出现韩文，重点考虑韩国”。
+    # latin 只是文字体系、覆盖面极广；若画面同时有韩文/日文等具体文字体系，
+    # 就不再展示“考虑美国、欧洲”这类会误导用户的兜底提示。
     language_hints: list[str] = []
+    latin_hint: str | None = None
     for clue in clues:
         if clue.get("dimension") != "language":
             continue
-        hint = _LANGUAGE_GEO_HINT.get(str(clue.get("value") or ""))
-        if hint and hint not in language_hints:
+        value = str(clue.get("value") or "")
+        hint = _LANGUAGE_GEO_HINT.get(value)
+        if not hint:
+            continue
+        if value == "latin":
+            latin_hint = hint
+        elif hint not in language_hints:
             language_hints.append(hint)
+    if not language_hints and latin_hint:
+        language_hints.append(latin_hint)
     parts.extend(language_hints)
 
-    scene_labels = [
-        str(item.get("text") or item.get("value") or "").strip()
-        for item in observations
-        if item.get("kind") == "scene_hypothesis"
-    ]
+    # 场景模型：每个维度只保留最可信的一项，再按原始余弦跨维度排序展示。
+    # 旧实现按维度顺序取前 3 项，道路/建筑维度永远排在前面，
+    # 自然景观照片也会被描述成「土路、住宅道路、工业建筑」。
+    best_scene: dict[str, tuple[float, str, str]] = {}
+    for item in observations:
+        if item.get("kind") != "scene_hypothesis":
+            continue
+        value = str(item.get("value") or "")
+        if not value or value.startswith("no_visible_"):
+            continue
+        dimension = str(item.get("dimension") or "")
+        raw = (item.get("trust") or {}).get("raw_cosine")
+        if not isinstance(raw, (int, float)) or not math.isfinite(float(raw)):
+            continue
+        label = _SCENE_VALUE_LABELS.get(value) or str(item.get("text") or value).strip()
+        if not label:
+            continue
+        current = best_scene.get(dimension)
+        if current is None or float(raw) > current[0]:
+            best_scene[dimension] = (float(raw), value, label)
+    scene_ranked = sorted(best_scene.items(), key=lambda pair: pair[1][0], reverse=True)
+    # 内陆水体与「沿海低地」互相矛盾，避免同时出现在同一条描述里。
+    inland_water = {"lake", "river", "canal", "pond_fountain"}
+    if best_scene.get("water", (0.0, "", ""))[1] in inland_water:
+        scene_ranked = [item for item in scene_ranked if item[1][1] != "coastal_lowland"]
+    # 只保留最可信的两个维度，减少弱相关标签带来的噪音。
+    scene_labels = [label for _, (_, _, label) in scene_ranked[:2]]
     if scene_labels:
-        parts.append("场景模型提示可能是：" + "、".join(f"「{label}」" for label in scene_labels[:3]) + "（仅供人工复核）")
+        parts.append("场景识别：" + "、".join(f"「{label}」" for label in scene_labels))
 
     if model_status.get("ranking_applied"):
         parts.append("该区域上下文已作为弱证据参与候选国家排序")
     if quality["issues"]:
         parts.append("区域质量提示：" + "、".join(quality["issues"]) + "，建议调整选区后重新分析")
-    if not applied and not language_hints and not ocr_texts:
-        parts.append("本轮没有识别到可用于判断地点的直接依据，可换一块包含招牌、路牌或地标的区域再试")
+    if not applied and not language_hints and not ocr_texts and not landmark_line:
+        scene_state = str(model_status.get("scene_state") or "")
+        if scene_ranked and scene_ranked[0][0] in {"water", "vegetation", "terrain"}:
+            parts.append("画面以自然景观为主，没有文字或地标可供直接定位，可结合拍摄地点或周边地理特征确认")
+        elif scene_state in {"unavailable", "disabled"}:
+            parts.append("场景模型暂不可用，本轮只完成了文字与图像质量分析")
+        elif str(model_status.get("state") or "") == "not_requested":
+            parts.append("该区域没有识别到可用的文字信息")
+        elif not scene_labels:
+            parts.append("该区域没有识别到可用于判断地点的文字或场景特征，可换一块包含招牌、路牌或地标的区域")
     return "；".join(parts) + "。"
 
 
