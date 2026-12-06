@@ -29,9 +29,9 @@ class VehicleAnalyzer(BaseAnalyzer):
             confidence = 0.45
             evidence = "高明度低饱和，可能为白/银色车辆"
         else:
-            value = "unknown_vehicle"
-            confidence = 0.2
-            evidence = "未检测到明显车辆特征"
+            # 没有可解释的车辆特征时不产出线索：只显示「未识别车辆」对用户
+            # 没有任何直观帮助，还会干扰排序说明。
+            return []
 
         return [
             Clue(

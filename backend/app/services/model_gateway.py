@@ -51,7 +51,7 @@ PROMPTS = ["a photo from {country}", "a street-level photo taken in {country}",
 
 MAX_CROPS = 8
 MAX_CROP_REGION_SIDE = 100_000
-MAX_SCENE_GROUPS = 6
+MAX_SCENE_GROUPS = 9
 MAX_SCENE_CANDIDATES = 2
 MAX_SCENE_LABEL_LENGTH = 120
 SCENE_GROUP_VALUES = {
@@ -71,12 +71,24 @@ SCENE_GROUP_VALUES = {
         "flat_ground", "sloped_ground", "hilly", "mountainous", "valley",
         "coastal_lowland",
     }),
+    "surface": frozenset({
+        "sand_desert", "bare_rock", "bare_soil", "grass_ground", "snow_ice",
+        "paved_ground",
+    }),
     "water": frozenset({
         "no_visible_water", "river", "lake", "sea_ocean", "canal", "pond_fountain",
     }),
     "vehicle": frozenset({
         "cars", "motorcycles_scooters", "bicycles", "buses", "trucks",
         "no_visible_vehicles",
+    }),
+    "vegetation_type": frozenset({
+        "palm_trees", "conifer_trees", "broadleaf_trees", "bamboo",
+        "cactus_scrub", "no_vegetation",
+    }),
+    "utility": frozenset({
+        "overhead_power_lines", "wooden_utility_poles", "concrete_utility_poles",
+        "no_visible_utility",
     }),
 }
 SCENE_DIMENSIONS = frozenset(SCENE_GROUP_VALUES)
@@ -89,6 +101,12 @@ MAX_REFERENCE_REGIONS = 20
 CITY_SCORE_TYPES = {"city_text_cosine", "city_reference_hybrid"}
 CITY_STATUSES = {"ok", "no_cities"}
 REFERENCE_AGGREGATIONS = {"max", "top2mean"}
+# A landmark is only surfaced when its cosine clearly beats both the runner-up
+# landmark and the fixed ordinary-scene prompts. These are display gates, not
+# calibrated probabilities; a miss simply means no landmark explanation.
+LANDMARK_MIN_COSINE = 0.26
+LANDMARK_MIN_MARGIN = 0.02
+LANDMARK_MIN_GENERIC_MARGIN = 0.02
 # Coordinates are catalog-sourced; a tolerance this tight only absorbs JSON
 # float round-tripping, not a genuinely different catalog.
 COORDINATE_TOLERANCE = 1e-4
@@ -96,6 +114,7 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _REFERENCE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _REGION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$")
 _SCENE_VALUE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_CITY_ID_RE = re.compile(r"^[1-9][0-9]*$")
 logger = logging.getLogger(__name__)
 
 
@@ -330,6 +349,116 @@ class StreetClipGateway:
             # Never log response bodies, headers, token, path or raw exception text.
             logger.warning("StreetCLIP unavailable; using rules (%s)", type(exc).__name__)
             return None
+
+    def detect_landmark(self, path: str | Path) -> dict | None:
+        """Return the validated famous-landmark explanation, if any.
+
+        Degrades to ``None`` on every failure: a landmark explanation is an
+        optional enrichment and must never block upload or ranking.
+        """
+        if not self.settings.streetclip_enabled:
+            return None
+        try:
+            url, timeout = self._endpoint()
+            payload = clean_image(path)
+            with httpx.Client(transport=self.transport, timeout=httpx.Timeout(timeout, connect=min(timeout, 3)),
+                              follow_redirects=False, trust_env=False) as client:
+                response = client.post(url + "/predict-landmarks", headers=self._headers(),
+                                       files={"file": ("image.jpg", payload, "image/jpeg")})
+                response.raise_for_status()
+                landmark = self.validate_landmark_response(response.json())
+            return landmark
+        except Exception as exc:
+            # Same discipline as the other model calls: type only, never payload.
+            logger.warning("StreetCLIP landmark unavailable; none (%s)", type(exc).__name__)
+            return None
+
+    def validate_landmark_response(self, data: object) -> dict | None:
+        """Validate ``/predict-landmarks`` and apply the display gates."""
+        if not isinstance(data, dict):
+            raise ValueError("invalid landmark payload")
+        if data.get("status") != "ok":
+            raise ValueError("invalid landmark status")
+        sha = data.get("image_sha256")
+        if not isinstance(sha, str) or not _SHA256_RE.match(sha):
+            raise ValueError("invalid landmark image digest")
+        margin = _finite_cosine(data.get("margin"), "landmark margin")
+        generic_margin = _finite_cosine(
+            data.get("generic_margin"), "landmark generic margin"
+        )
+        raw_candidates = data.get("candidates")
+        if not isinstance(raw_candidates, list) or len(raw_candidates) > 3:
+            raise ValueError("invalid landmark candidates")
+        countries = self.country_isos()
+        candidates: list[dict] = []
+        for raw in raw_candidates:
+            if not isinstance(raw, dict):
+                raise ValueError("invalid landmark candidate")
+            iso = _required_text(raw.get("country_iso"), "landmark country").upper()
+            if len(iso) != 2 or iso not in countries:
+                raise ValueError("landmark country outside the catalog")
+            candidates.append({
+                "value": _required_text(raw.get("value"), "landmark value")[:64],
+                "label": _required_text(raw.get("label"), "landmark label")[:64],
+                "country_iso": iso,
+                "city": _required_text(raw.get("city"), "landmark city")[:120],
+                "city_zh": _required_text(raw.get("city_zh"), "landmark city_zh")[:120],
+                "raw_cosine": _finite_cosine(raw.get("raw_cosine"), "landmark cosine"),
+            })
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: (-item["raw_cosine"], item["value"]))
+        top = candidates[0]
+        if top["raw_cosine"] < LANDMARK_MIN_COSINE:
+            return None
+        if len(candidates) >= 2:
+            runner_up = max(item["raw_cosine"] for item in candidates[1:])
+            if top["raw_cosine"] - runner_up < LANDMARK_MIN_MARGIN:
+                return None
+        if generic_margin < LANDMARK_MIN_GENERIC_MARGIN:
+            return None
+        city_id, city_zh = self._resolve_landmark_city(
+            top["country_iso"], top["city"], top["city_zh"]
+        )
+        return {
+            "value": top["value"],
+            "label": top["label"],
+            "country_iso": top["country_iso"],
+            "country_name_zh": self._country_name_zh(top["country_iso"]),
+            "city": top["city"],
+            "city_id": city_id,
+            "city_zh": city_zh,
+            "raw_cosine": round(top["raw_cosine"], 4),
+            "margin": round(margin, 4),
+            "generic_margin": round(generic_margin, 4),
+            "image_sha256": sha,
+        }
+
+    def _country_name_zh(self, iso: str) -> str | None:
+        for record in self._catalog().countries():
+            if record.get("iso") == iso:
+                name = str(record.get("name_zh") or record.get("name") or "").strip()
+                return name or None
+        return None
+
+    def _resolve_landmark_city(
+        self, iso: str, city: str, city_zh: str
+    ) -> tuple[str | None, str | None]:
+        """Map the vocabulary city name onto one catalog city (best effort)."""
+        try:
+            index = load_city_index(self._catalog().path).get(iso, {})
+        except (CityCatalogError, ValueError):
+            return None, None
+        key = " ".join(city.split()).casefold()
+        if not key:
+            return None, None
+        exact = [row for row in index.values() if row.name.casefold() == key]
+        if not exact:
+            exact = [row for row in index.values() if row.name.casefold().startswith(key)]
+        if not exact:
+            return None, city_zh
+        row = max(exact, key=lambda item: item.population)
+        return str(row.city_id), city_name_zh(row.city_id, row.name)
 
     def rank_cities(
         self,
@@ -730,7 +859,58 @@ class StreetClipGateway:
             reference = None
         if reference is not None:
             base["reference"] = reference
+        try:
+            landmark = self._validate_landmark(
+                data.get("landmark") if isinstance(data, dict) else None
+            )
+        except ValueError as exc:
+            # A malformed landmark explanation only loses that explanation; the
+            # validated country ranking it was attached to stays usable.
+            logger.warning("StreetCLIP landmark evidence dropped (%s)", exc)
+            landmark = None
+        if landmark is not None:
+            base["landmark"] = landmark
         return base
+
+    def _validate_landmark(self, data: object) -> dict | None:
+        """Validate the optional persisted landmark explanation (None = absent)."""
+        if data is None:
+            return None
+        if not isinstance(data, dict):
+            raise ValueError("invalid landmark evidence")
+        iso = _required_text(data.get("country_iso"), "landmark country").upper()
+        if iso not in self.country_isos():
+            raise ValueError("landmark country outside the catalog")
+        label = _required_text(data.get("label"), "landmark label")[:64]
+        city_zh = data.get("city_zh")
+        if city_zh is not None and not isinstance(city_zh, str):
+            raise ValueError("invalid landmark city_zh")
+        city_id = data.get("city_id")
+        if city_id is not None:
+            city_id = str(city_id)
+            if not _CITY_ID_RE.match(city_id):
+                raise ValueError("invalid landmark city id")
+        digest = data.get("image_sha256")
+        if digest is not None:
+            digest = self._validate_sha256(digest)
+        return {
+            "value": _required_text(data.get("value"), "landmark value")[:64],
+            "label": label,
+            "country_iso": iso,
+            "country_name_zh": (
+                _required_text(data.get("country_name_zh"), "landmark country name")
+                if data.get("country_name_zh") else None
+            ),
+            "city": _required_text(data.get("city"), "landmark city")[:120],
+            "city_id": city_id,
+            "city_zh": (city_zh or "")[:120] or None,
+            "raw_cosine": _finite_cosine(data.get("raw_cosine"), "landmark cosine"),
+            "margin": _finite_cosine(data.get("margin") or 0.0, "landmark margin"),
+            "generic_margin": _finite_cosine(
+                data.get("generic_margin") or 0.0, "landmark generic margin"
+            ),
+            "image_sha256": digest,
+        }
 
     def _validate_reference(self, data: object) -> dict | None:
         """Validate the optional labeled-reference sidecar (``None`` = absent).

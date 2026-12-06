@@ -17,16 +17,18 @@ function displayableCityName(value: unknown): string {
 }
 
 /**
- * One title policy for city rows and guided city targets. Prefer the
- * backend-localized name, then the authoritative original name; only render an
- * unnamed marker when no usable name exists at all.
+ * 候选城市统一中文显示：有中文译名时只显示中文，
+ * 没有译名（离线词表与 LLM 都未覆盖）时回退原名，避免出现“未命名”。
  */
 export function displayCityName(
   city: CityDisplayNameSource | null | undefined,
 ): string {
-  const localized = displayableCityName(city?.name_zh)
-  if (localized) return localized
-  return displayableCityName(city?.name) || displayableCityName(city?.label) || '未命名城市'
+  return (
+    displayableCityName(city?.name_zh)
+    || displayableCityName(city?.name)
+    || displayableCityName(city?.label)
+    || '未命名城市'
+  )
 }
 
 /**

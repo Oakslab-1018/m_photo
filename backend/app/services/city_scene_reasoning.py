@@ -35,6 +35,9 @@ SCENE_TOTAL_CAP = 0.08
 SCENE_MIN_SPAN = 0.005
 SCENE_MAX_NOTES = 8
 
+#: 低于界面显示精度的场景增益不再展示：+0.000 的条目对用户没有意义。
+MIN_VISIBLE_SCENE_GAIN = 0.001
+
 _PLACE_DIMENSIONS = frozenset({"place_name", "signage"})
 _NON_DISCRIMINATING_DIMENSIONS = frozenset({"language", "driving_side"})
 _EXCLUSIVE_VALUE_GROUPS = {
@@ -68,6 +71,16 @@ class SceneObservation:
 class SceneSelection:
     observations: tuple[SceneObservation, ...]
     notes: tuple[str, ...]
+
+
+def _scene_term_evidence(observation: SceneObservation) -> str:
+    """给场景线索配一句用户能看懂的说明，而不是模型内部指标。"""
+    text = str(observation.evidence or "").strip()
+    if text:
+        return text
+    detail = city_scene_value(observation.dimension, observation.value)
+    label = detail.label if detail is not None else observation.value
+    return f"画面特征接近「{label}」类参考城市（仅用于排序，不是城市属性）"
 
 
 @dataclass(frozen=True)
@@ -421,7 +434,7 @@ def apply_scene_residual(
         for observation, gains in dimension_gains:
             raw_gain = gains.get(city_id, 0.0)
             effective_gain = raw_gain * apply_fraction / dimension_count
-            if abs(effective_gain) <= 1e-12:
+            if abs(effective_gain) < MIN_VISIBLE_SCENE_GAIN:
                 continue
             terms.append({
                 "dimension": observation.dimension,
@@ -436,10 +449,7 @@ def apply_scene_residual(
                 "gain": round(effective_gain, 6),
                 "raw_gain": round(raw_gain, 6),
                 "weight": round(apply_fraction / dimension_count, 6),
-                "evidence": (
-                    "StreetCLIP 画面条件模型相似度；"
-                    "这是模型相似度残差，不是已核验的城市属性"
-                ),
+                "evidence": _scene_term_evidence(observation),
                 "signal_kind": SCENE_SIGNAL_KIND,
                 "match_kind": SCENE_MATCH_KIND,
             })

@@ -6,6 +6,7 @@ import type {
   RegionBBox,
   RegionDedupe,
   RegionImage,
+  RegionLandmark,
   RegionModelStatus,
   RegionObservation,
   RegionObservationKind,
@@ -204,6 +205,30 @@ function normalizeModelStatus(value: unknown): RegionModelStatus {
   }
 }
 
+function normalizeLandmark(value: unknown): RegionLandmark | null {
+  if (!isRecord(value)) return null
+  const label = cleanString(value.label)
+  if (!label) return null
+  const contour: number[][] = []
+  if (Array.isArray(value.contour)) {
+    for (const point of value.contour) {
+      if (!Array.isArray(point) || point.length < 2) continue
+      const x = finiteNumber(point[0])
+      const y = finiteNumber(point[1])
+      if (x === null || y === null) continue
+      contour.push([Math.min(1, Math.max(0, x)), Math.min(1, Math.max(0, y))])
+    }
+  }
+  return {
+    label,
+    place: cleanString(value.place),
+    image_url: cleanString(value.image_url),
+    contour,
+    bbox_norm: normalizeRegionBBox(value.bbox_norm),
+    coverage: finiteNumber(value.coverage),
+  }
+}
+
 export function normalizeRegionReport(value: unknown): RegionReport | null {
   if (!isRecord(value)) return null
   const id = cleanString(value.id)
@@ -247,6 +272,7 @@ export function normalizeRegionReport(value: unknown): RegionReport | null {
     question_suggestions: normalizeQuestions(value.question_suggestions),
     summary: cleanString(value.summary) ?? '',
     dedupe,
+    landmark: normalizeLandmark(value.landmark),
   }
 }
 

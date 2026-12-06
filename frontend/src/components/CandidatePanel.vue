@@ -25,7 +25,6 @@ import {
   normalizeIsoCode,
   regionScopeLabel,
 } from '@/utils/geo'
-import ReferenceMatches from '@/components/ReferenceMatches.vue'
 import PlaceMatchEvidence from '@/components/PlaceMatchEvidence.vue'
 
 const props = defineProps<{
@@ -61,8 +60,8 @@ const props = defineProps<{
   guidedDataReady?: boolean
   /** Current server-guided level used to keep the candidate tab label accurate. */
   guidedStage?: GuidedStage | null
-  /** Render candidates, references, or both. The map never lives in this panel. */
-  surface?: 'all' | 'candidates' | 'references'
+  /** Render the full candidate panel or only the country/city rankings. */
+  surface?: 'all' | 'candidates'
 }>()
 
 const emit = defineEmits<{
@@ -77,12 +76,11 @@ const emit = defineEmits<{
   expand: []
 }>()
 
-type CandidateTab = 'country' | 'city' | 'reference'
+type CandidateTab = 'country' | 'city'
 
 const ALL_TABS: Array<{ key: CandidateTab; label: string }> = [
   { key: 'country', label: '国家' },
   { key: 'city', label: '城市' },
-  { key: 'reference', label: '参考' },
 ]
 
 const guidedTabLabel = computed(() => {
@@ -96,11 +94,7 @@ const guidedTabLabel = computed(() => {
   }
 })
 const tabs = computed(() => {
-  const surface = props.surface ?? 'all'
-  if (surface === 'references') return []
-  let available = surface === 'candidates'
-    ? ALL_TABS.filter((tab) => tab.key !== 'reference')
-    : [...ALL_TABS]
+  let available = [...ALL_TABS]
   // In guided mode the server-ranked Top-5 is the only candidate source; the
   // legacy directory city tab would bypass that contract.
   if (props.guidedMode) available = available.filter((tab) => tab.key !== 'city')
@@ -110,8 +104,7 @@ const tabs = computed(() => {
       : tab,
   )
 })
-const initialTab = (): CandidateTab => props.surface === 'references' ? 'reference' : 'country'
-const activeTab = ref<CandidateTab>(initialTab())
+const activeTab = ref<CandidateTab>('country')
 
 const guidedTopCandidates = computed(() =>
   props.guidedMode
@@ -159,18 +152,11 @@ const countryCount = computed(() =>
 
 watch(tabs, (current) => {
   if (!current.length) {
-    activeTab.value = 'reference'
+    activeTab.value = 'country'
     return
   }
   if (!current.some((tab) => tab.key === activeTab.value)) activeTab.value = 'country'
 })
-
-watch(
-  () => props.surface,
-  (surface) => {
-    activeTab.value = surface === 'references' ? 'reference' : 'country'
-  },
-)
 
 const cityPickerIso = ref('')
 const citySource = ref('')
@@ -199,16 +185,6 @@ watch(
     citySource.value = normalizeIsoCode(value ?? '')
   },
 )
-
-const referenceCount = computed(() => {
-  const ids = new Set<string>()
-  for (const score of props.scores) {
-    for (const match of score.reference_matches ?? []) {
-      if (match?.reference_id) ids.add(match.reference_id)
-    }
-  }
-  return ids.size
-})
 
 const cityCount = computed(() => props.cityScores?.length ?? 0)
 
@@ -269,7 +245,6 @@ function isForeignCitySelection(): boolean {
         {{ tab.label }}
         <span v-if="tab.key === 'country' && countryCount" class="tab-count">{{ countryCount }}</span>
         <span v-else-if="tab.key === 'city' && cityCount" class="tab-count">{{ cityCount }}</span>
-        <span v-else-if="tab.key === 'reference' && referenceCount" class="tab-count">{{ referenceCount }}</span>
       </button>
       <button
         v-if="collapsible"
@@ -286,7 +261,7 @@ function isForeignCitySelection(): boolean {
       </button>
     </div>
 
-    <div v-if="surface !== 'references'" v-show="activeTab === 'country' && !collapsed" class="candidate-body">
+    <div v-show="activeTab === 'country' && !collapsed" class="candidate-body">
       <template v-if="guidedMode">
         <div v-if="guidedDataReady === false" class="candidate-empty">
           正在加载…
@@ -401,7 +376,7 @@ function isForeignCitySelection(): boolean {
       </template>
     </div>
 
-    <div v-if="surface !== 'references' && !guidedMode" v-show="activeTab === 'city' && !collapsed" class="candidate-body">
+    <div v-if="!guidedMode" v-show="activeTab === 'city' && !collapsed" class="candidate-body">
       <div v-if="guidedMode && guidedDataReady === false" class="candidate-empty">
         正在加载…
         <span class="next">加载完成前不会显示旧的城市候选</span>
@@ -468,17 +443,6 @@ function isForeignCitySelection(): boolean {
         </article>
       </template>
       </template>
-    </div>
-
-    <div v-if="surface !== 'candidates'" v-show="activeTab === 'reference' && !collapsed" class="candidate-body reference-tab">
-      <div v-if="guidedMode && guidedDataReady === false" class="candidate-empty">
-        正在加载…
-      </div>
-      <div v-else-if="guidedMode && !guidedCandidatesUnlocked" class="candidate-empty candidate-locked">
-        先核对观察，再查看参考街景
-        <span class="next">核对完成前，参考候选不会提前显示。</span>
-      </div>
-      <ReferenceMatches v-else :scores="scores" />
     </div>
   </section>
 </template>

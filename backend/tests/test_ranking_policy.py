@@ -94,6 +94,60 @@ def test_model_fusion_ignores_automated_color_heuristics(runtime_settings):
     assert all(not score.fusion for score in scores)
 
 
+def _ocr_language(value: str, confidence: float = 0.9, group: str | None = None) -> Clue:
+    extra = {"origin_source": "ocr", "reliable": True}
+    if group:
+        extra["origin_group"] = group
+    return Clue("language", value, confidence, source="ocr", extra=extra)
+
+
+def test_latin_script_alone_never_ranks_countries(runtime_settings):
+    """latin 命中 209/250 个国家，单凭它无法区分国家，不应产生候选。"""
+    engine = ReasoningEngine()
+    latin = [_ocr_language("latin", 0.99, f"ocr:latin-{index}") for index in range(40)]
+    assert engine.infer(latin, top_n=5) == []
+
+
+def test_korean_evidence_outranks_bulk_latin_signage(runtime_settings):
+    """韩文招牌应压过大量英文招牌，且重复韩文行不叠加分数。"""
+    engine = ReasoningEngine()
+    latin = [_ocr_language("latin", 0.99, f"ocr:latin-{index}") for index in range(40)]
+    korean = [_ocr_language("ko", 0.99, f"ocr:ko-{index}") for index in range(9)]
+    japanese = [_ocr_language("ja", 0.90, "ocr:ja-0")]
+
+    scores = engine.infer([*latin, *korean, *japanese], top_n=10)
+    assert scores
+    assert {scores[0].iso, scores[1].iso} == {"KR", "KP"}
+    assert scores[0].score == pytest.approx(1.0)
+    assert scores[1].score == pytest.approx(1.0)
+    # 目录里 ko 只对应 KR/KP；日文证据较弱但仍应排在（被忽略的）latin 国家之前。
+    jp = next((score for score in scores if score.iso == "JP"), None)
+    assert jp is not None
+    assert jp.score == pytest.approx(0.90 / 0.99, abs=1e-6)
+    assert all(score.iso in {"KR", "KP", "JP"} for score in scores)
+
+
+def test_region_summary_drops_latin_hint_when_specific_script_exists():
+    from backend.app.services.region_analysis import _summary
+
+    def build(values):
+        return _summary(
+            quality={"issues": [], "metrics": {}},
+            ocr_status={"enabled": True, "available": True, "state": "ok"},
+            model_status={},
+            observations=[{"kind": "ocr_text", "text": "홍콩반점"}],
+            clues=[{"dimension": "language", "value": value} for value in values],
+            applied=True,
+        )
+
+    korean = build(["latin", "ko"])
+    assert "重点考虑韩国" in korean
+    assert "美国、欧洲" not in korean
+
+    latin_only = build(["latin"])
+    assert "美国、欧洲" in latin_only
+
+
 def test_analyzer_metadata_marks_color_clues_display_only(runtime_settings, tmp_path):
     from pathlib import Path
     from PIL import Image
@@ -107,6 +161,10 @@ def test_analyzer_metadata_marks_color_clues_display_only(runtime_settings, tmp_
     Image.new("RGB", (64, 64), (20, 20, 20)).save(image)
     for analyzer in (ClimateAnalyzer(), VegetationAnalyzer(), BuildingAnalyzer(), VehicleAnalyzer()):
         clues = analyzer.analyze(str(image))
+        # 判断不出植被/建筑风格时不再产出「不明显」类噪音线索。
+        if isinstance(analyzer, (VegetationAnalyzer, BuildingAnalyzer)):
+            assert clues == []
+            continue
         assert clues
         for clue in clues:
             assert clue.extra["display_only"] is True

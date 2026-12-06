@@ -5,7 +5,15 @@
  * console. Explicit configuration overrides the bundled Esri World Imagery
  * raster style used by default.
  */
-export const ESRI_WORLD_IMAGERY_STYLE_URL = `${import.meta.env.BASE_URL}esri-world-imagery-style.json`
+/**
+ * Default basemap: the bundled Esri World Imagery satellite raster style.
+ * Tiles are fetched through the local dev-server proxy (see server.proxy in
+ * vite.config.ts) because some networks block direct browser requests to the
+ * tile host; the imagery itself is unchanged.
+ */
+export const DEFAULT_STYLE_URL = `${import.meta.env.BASE_URL}esri-world-imagery-style.json`
+/** Satellite-only alternates, selectable through VITE_MAP_STYLE_URL. */
+export const ESRI_WORLD_IMAGERY_STYLE_URL = DEFAULT_STYLE_URL
 
 export type MapStyleSource = 'configured' | 'default'
 
@@ -41,7 +49,7 @@ export function resolveMapStyle(env: MapStyleEnv): MapStyleConfig {
     }
   }
   return {
-    styleUrl: ESRI_WORLD_IMAGERY_STYLE_URL,
+    styleUrl: DEFAULT_STYLE_URL,
     source: 'default',
     demoOnly: false,
   }

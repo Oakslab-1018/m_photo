@@ -10,7 +10,7 @@ import { useImmersiveLayout } from '@/composables/useImmersiveLayout'
 
 export type FocusMode = 'collab' | 'map' | 'photo'
 export type MobileSheetState = 'peek' | 'half' | 'full'
-export type EvidenceTab = 'photo' | 'clues' | 'references'
+export type EvidenceTab = 'photo' | 'clues'
 export type WorkspaceModal = 'history' | 'evidence'
 
 export interface UseWorkspaceLayoutOptions {

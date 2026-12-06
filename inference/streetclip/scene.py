@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-SCENE_PROMPT_TEMPLATE_VERSION = "streetclip-scene-prompts-v1"
+SCENE_PROMPT_TEMPLATE_VERSION = "streetclip-scene-prompts-v4"
 
 # Deliberately conservative and intentionally uncalibrated.  A group whose two
 # best cosine scores are closer than this is flagged uncertain for review.
@@ -78,8 +78,8 @@ SCENE_GROUPS: tuple[SceneGroupDefinition, ...] = (
                 value="unpaved_road",
                 label="土路或碎石路",
                 prompts=(
-                    "an unpaved dirt or gravel road",
-                    "a rural road without paved asphalt",
+                    "a dirt track or gravel track with visible tire ruts and loose stones",
+                    "a rough unpaved country track between fields",
                 ),
             ),
             SceneOption(
@@ -160,40 +160,40 @@ SCENE_GROUPS: tuple[SceneGroupDefinition, ...] = (
                 value="dense_green",
                 label="茂密绿地",
                 prompts=(
-                    "dense green vegetation surrounding a street",
-                    "a street bordered by thick green foliage",
+                    "dense green forest foliage and thick undergrowth",
+                    "lush green vegetation covering the ground and hillside",
                 ),
             ),
             SceneOption(
                 value="sparse_green",
                 label="稀疏植被",
                 prompts=(
-                    "only sparse vegetation around a street",
-                    "a mostly paved street scene with little greenery",
+                    "only sparse vegetation on mostly bare ground",
+                    "a nearly bare scene with very little greenery",
                 ),
             ),
             SceneOption(
                 value="grass_lawn",
                 label="草地或草坪",
                 prompts=(
-                    "a street beside a grassy lawn or field",
-                    "a mowed grass area next to a road",
+                    "a grassy lawn meadow or field of green grass",
+                    "a mowed grass area or open grassland",
                 ),
             ),
             SceneOption(
                 value="flowering_plants",
                 label="花卉植物",
                 prompts=(
-                    "flowering plants or shrubs beside a street",
-                    "visible flowers and garden vegetation near a road",
+                    "flowering plants and shrubs in bloom",
+                    "colorful flowers among green vegetation",
                 ),
             ),
             SceneOption(
                 value="dry_vegetation",
                 label="干燥植被",
                 prompts=(
-                    "dry scrub or arid vegetation beside a road",
-                    "brown dry vegetation in a street scene",
+                    "dry brown scrub and arid vegetation",
+                    "dry brush in a parched landscape",
                 ),
             ),
         ),
@@ -205,48 +205,102 @@ SCENE_GROUPS: tuple[SceneGroupDefinition, ...] = (
                 value="flat_ground",
                 label="平坦地面",
                 prompts=(
-                    "a street on visibly flat level ground",
-                    "a level street with no apparent slope",
+                    "flat level ground with no apparent slope",
+                    "a level open area without hills",
                 ),
             ),
             SceneOption(
                 value="sloped_ground",
                 label="坡地",
                 prompts=(
-                    "a street on a noticeable slope or incline",
-                    "a road climbing or descending a hillside",
+                    "a noticeable slope or incline of the ground",
+                    "terrain rising or descending on a hillside",
                 ),
             ),
             SceneOption(
                 value="hilly",
                 label="丘陵",
                 prompts=(
-                    "a street scene among rolling hills",
-                    "hilly terrain with roads following the hills",
+                    "rolling green hills and low ridges",
+                    "hilly terrain with hills rising gently",
                 ),
             ),
             SceneOption(
                 value="mountainous",
                 label="山地",
                 prompts=(
-                    "a street in a mountainous landscape",
-                    "steep mountain terrain visible around a road",
+                    "steep forested mountain slopes and peaks",
+                    "a mountainous landscape with rugged high terrain",
                 ),
             ),
             SceneOption(
                 value="valley",
                 label="谷地",
                 prompts=(
-                    "a street in a valley between elevated terrain",
-                    "a road in a low valley with slopes on both sides",
+                    "a deep valley between steep slopes or mountains",
+                    "a low valley surrounded by elevated terrain",
                 ),
             ),
             SceneOption(
                 value="coastal_lowland",
                 label="沿海低地",
                 prompts=(
-                    "a street on low coastal terrain",
-                    "a road near the coast at low elevation",
+                    "low coastal terrain beside the water",
+                    "flat land next to the sea or ocean",
+                ),
+            ),
+        ),
+    ),
+    SceneGroupDefinition(
+        dimension="surface",
+        options=(
+            SceneOption(
+                value="sand_desert",
+                label="沙地或沙漠",
+                prompts=(
+                    "a desert of golden sand",
+                    "sand dunes in a desert",
+                    "a sandy desert under the sun",
+                ),
+            ),
+            SceneOption(
+                value="bare_rock",
+                label="裸露岩石",
+                prompts=(
+                    "bare rock or weathered stone surface",
+                    "a cliff or structure made of rough stone",
+                ),
+            ),
+            SceneOption(
+                value="bare_soil",
+                label="裸土或泥地",
+                prompts=(
+                    "bare soil or dirt ground",
+                    "dry earth without vegetation",
+                ),
+            ),
+            SceneOption(
+                value="grass_ground",
+                label="草地",
+                prompts=(
+                    "ground covered with green grass",
+                    "a grassy field or lawn surface",
+                ),
+            ),
+            SceneOption(
+                value="snow_ice",
+                label="雪地或冰面",
+                prompts=(
+                    "snow-covered ground",
+                    "ice and snow surface",
+                ),
+            ),
+            SceneOption(
+                value="paved_ground",
+                label="铺装地面",
+                prompts=(
+                    "paved asphalt or concrete ground",
+                    "a paved road or plaza surface",
                 ),
             ),
         ),
@@ -258,48 +312,48 @@ SCENE_GROUPS: tuple[SceneGroupDefinition, ...] = (
                 value="no_visible_water",
                 label="未见水体",
                 prompts=(
-                    "a street scene with no visible body of water",
-                    "a dry street view without rivers lakes or sea",
+                    "a dry scene with no visible body of water",
+                    "a landscape without any river lake or sea",
                 ),
             ),
             SceneOption(
                 value="river",
                 label="河流",
                 prompts=(
-                    "a street beside a river",
-                    "a river visible from a road or bridge",
+                    "a clear river or stream flowing through a natural landscape",
+                    "moving river water with visible current and a rocky riverbed",
                 ),
             ),
             SceneOption(
                 value="lake",
                 label="湖泊",
                 prompts=(
-                    "a street beside a lake",
-                    "a lake visible from a road or shoreline",
+                    "a clear turquoise lake with calm still water",
+                    "a mountain lake with clear shallow water over a rocky lakebed",
                 ),
             ),
             SceneOption(
                 value="sea_ocean",
                 label="海洋",
                 prompts=(
-                    "a street beside the sea or ocean",
-                    "coastal water visible from a road or promenade",
+                    "open sea or ocean water stretching to the horizon",
+                    "coastal ocean water and shoreline",
                 ),
             ),
             SceneOption(
                 value="canal",
                 label="运河",
                 prompts=(
-                    "a street beside a canal",
-                    "an urban canal visible from a road",
+                    "a narrow canal with still water",
+                    "an urban canal lined with buildings",
                 ),
             ),
             SceneOption(
                 value="pond_fountain",
                 label="水池或喷泉",
                 prompts=(
-                    "a small pond or fountain visible in a street scene",
-                    "a decorative water feature beside a street",
+                    "a small pond or fountain with calm water",
+                    "a decorative water feature with a jet or basin",
                 ),
             ),
         ),
@@ -353,6 +407,96 @@ SCENE_GROUPS: tuple[SceneGroupDefinition, ...] = (
                 prompts=(
                     "a street scene with no visible vehicles",
                     "an empty road or pedestrian area without cars buses or trucks",
+                ),
+            ),
+        ),
+    ),
+    SceneGroupDefinition(
+        dimension="vegetation_type",
+        options=(
+            SceneOption(
+                value="palm_trees",
+                label="棕榈树",
+                prompts=(
+                    "tall palm trees along a road or coastline",
+                    "a tropical scene with palm trees",
+                ),
+            ),
+            SceneOption(
+                value="conifer_trees",
+                label="针叶树",
+                prompts=(
+                    "conifer or pine trees with dark evergreen needles",
+                    "a forest of pine or fir trees",
+                ),
+            ),
+            SceneOption(
+                value="broadleaf_trees",
+                label="阔叶树",
+                prompts=(
+                    "broadleaf deciduous trees with wide green leaves",
+                    "leafy green deciduous trees",
+                ),
+            ),
+            SceneOption(
+                value="bamboo",
+                label="竹林",
+                prompts=(
+                    "a dense grove of tall green bamboo",
+                    "bamboo stalks growing together",
+                ),
+            ),
+            SceneOption(
+                value="cactus_scrub",
+                label="仙人掌或荒漠灌木",
+                prompts=(
+                    "cactus plants or thorny desert scrub",
+                    "dry desert shrubs and cacti",
+                ),
+            ),
+            SceneOption(
+                value="no_vegetation",
+                label="无植被",
+                prompts=(
+                    "a scene with no trees or plants at all",
+                    "bare ground without any vegetation",
+                ),
+            ),
+        ),
+    ),
+    SceneGroupDefinition(
+        dimension="utility",
+        options=(
+            SceneOption(
+                value="overhead_power_lines",
+                label="架空电线",
+                prompts=(
+                    "overhead utility power lines strung between poles",
+                    "electrical wires on poles above a street",
+                ),
+            ),
+            SceneOption(
+                value="wooden_utility_poles",
+                label="木质电线杆",
+                prompts=(
+                    "wooden utility poles along a road",
+                    "telephone poles made of wood with wires",
+                ),
+            ),
+            SceneOption(
+                value="concrete_utility_poles",
+                label="混凝土电线杆",
+                prompts=(
+                    "concrete utility poles with overhead wires",
+                    "cement power poles beside a street",
+                ),
+            ),
+            SceneOption(
+                value="no_visible_utility",
+                label="未见电线杆或电线",
+                prompts=(
+                    "a scene with no utility poles or overhead wires",
+                    "no power lines or poles visible",
                 ),
             ),
         ),

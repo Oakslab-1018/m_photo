@@ -63,6 +63,7 @@ from ..schemas import (
 )
 from .city_catalog import CityRow
 from .city_labels import city_name_zh
+from .city_name_localizer import localize_city_targets
 from .city_reasoning import CityClueReasoner
 from .city_scene_reasoning import scene_clue_pairs, select_scene_observations
 from .deepseek import DeepSeekClient, narration_matches_action
@@ -96,6 +97,44 @@ MAX_QUESTION_OPTIONS = 5
 MAX_COUNTRY_CLUE_QUESTIONS = 3
 _STREET_SUFFIXES = ("大道", "路", "街", "巷", "弄")
 
+# 用户直接声称「这是地标建筑」时，回答真实的地标检测结果，而不是笼统记录线索。
+_LANDMARK_CLAIM_RE = re.compile(r"地标|标志性建筑|著名建筑")
+# 水体检测：OCR/语义线索用 waterbody，区域场景模型用 water。
+_WATER_CLUE_DIMENSIONS = frozenset({"waterbody", "water"})
+# 用户在要提示/求助（而不是陈述线索）时，给出可用线索类型，避免回复成「重复记录」。
+_HELP_REQUEST_TOKENS = (
+    "还有什么线索", "有什么线索", "还有线索", "给点提示", "给个提示", "提示一下",
+    "帮我看看", "你能做什么", "还能问什么", "怎么继续", "接下来怎么办",
+    "不知道", "看不出来", "猜不到", "没法判断",
+)
+# 用户口述地名时常带的口语前缀，展示线索时去掉（"看起来像中国云南" → "中国云南"）。
+_CLAIM_HEDGE_PREFIXES = (
+    "看起来像", "看上去像", "看起来是", "看上去是", "好像是", "像是",
+    "感觉像", "可能是", "像",
+)
+
+
+def _strip_claim_hedge(text: str) -> str:
+    stripped = text.strip().strip("，,。 ")
+    for prefix in _CLAIM_HEDGE_PREFIXES:
+        if stripped.startswith(prefix) and len(stripped) > len(prefix):
+            return stripped[len(prefix):].strip("，,。 ")
+    return stripped
+_NEGATIVE_WATER_VALUES = frozenset({"no_visible_water"})
+_WATER_SCENE_LABELS = {
+    "lake": "湖泊",
+    "river": "河流",
+    "sea": "海洋",
+    "ocean": "海洋",
+    "sea_ocean": "海洋",
+    "bay": "海湾",
+    "harbor": "港口",
+    "canal": "运河",
+    "waterfall": "瀑布",
+    "pond_fountain": "水池或喷泉",
+    "reservoir": "水库",
+}
+
 _CITY_ID_RE = re.compile(r"^[1-9][0-9]*$")
 _ADMIN1_ID_RE = re.compile(r"^([A-Z]{2})\.(.+)$")
 _UPPER_ISO_RE = re.compile(r"(?<![A-Za-z])([A-Z]{2})(?![A-Za-z])")
@@ -113,6 +152,40 @@ _CLUE_PRIORITY = {
     "climate": 6,
     "vehicle": 7,
 }
+# `latin` 是文字体系而不是具体语言：目录里 209/250 个国家都使用拉丁字母，
+# 单凭它无法区分国家（排序阶段已忽略）。因此不向用户逐条追问“这是拉丁字母吗”，
+# 也不应让这类线索阻塞地点确认。
+_UNREVIEWABLE_LANGUAGE_VALUES = frozenset({"latin"})
+#: 只有招牌原文需要做「信息量」判断：楼层号（3F）、门牌/电话（011-822-1108）、
+#: 价格（19,800）、单字母/单字（N、第）这类 OCR 碎片无法帮助定位，
+#: 不该占用用户的核对时间。目录校验过的 place_name（值可能是 ISO 代码）不在此列。
+_INFORMATIVE_TEXT_DIMENSIONS = frozenset({"signage"})
+_MIN_INFORMATIVE_ALPHA_CHARS = 3
+_MIN_INFORMATIVE_CJK_CHARS = 2
+
+
+def _is_informative_text(text: str) -> bool:
+    """判断一条招牌文字是否包含足够的信息量，值得让用户核对。"""
+    cjk = 0
+    alpha = 0
+    for char in text:
+        if not char.isalpha():
+            continue
+        code = ord(char)
+        if (
+            0x3040 <= code <= 0x30FF      # 日文假名
+            or 0x3400 <= code <= 0x4DBF   # 扩展汉字
+            or 0x4E00 <= code <= 0x9FFF   # 汉字
+            or 0xAC00 <= code <= 0xD7AF   # 韩文谚文
+            or 0x1100 <= code <= 0x11FF   # 谚文字母
+            or 0xF900 <= code <= 0xFAFF   # 兼容汉字
+        ):
+            cjk += 1
+        else:
+            alpha += 1
+    if cjk:
+        return cjk >= _MIN_INFORMATIVE_CJK_CHARS
+    return alpha >= _MIN_INFORMATIVE_ALPHA_CHARS
 _LEVEL_LABELS = {"country": "国家", "admin1": "一级行政区", "city": "城市"}
 
 # 面向用户的复核文案复用共享中文取值标签；个别展示口径在此覆盖。
@@ -518,6 +591,39 @@ def _review_question(record: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _signage_group_question(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """把整张照片的招牌文字合并成一个整体核对问题。
+
+    逐条追问“这是「MASSAGE」吗”“这是「VEGAN」吗”会让用户反复判断
+    同一类观察，因此一次性给出整体确认；确认后所有招牌文字一并落定。
+    """
+    examples: list[str] = []
+    for record in records:
+        value = str(record.get("value") or "").strip()
+        if value and value not in examples:
+            examples.append(value)
+        if len(examples) >= 3:
+            break
+    quoted = "、".join(f"「{item}」" for item in examples)
+    if len(records) <= 1:
+        message = f"照片里识别到招牌文字{quoted}，准确吗？"
+    else:
+        message = f"照片里共识别到 {len(records)} 条招牌文字（如 {quoted}），整体识别准确吗？"
+    first = records[0]
+    return {
+        "id": f"review:{first.get('id')}",
+        "kind": "review_clue",
+        "message": message,
+        "dimension": "signage",
+        "clue_id": str(first.get("id") or ""),
+        "group_size": len(records),
+        "options": [
+            {"value": "confirmed", "label": "确认"},
+            {"value": "rejected", "label": "否定"},
+        ],
+    }
+
+
 @dataclass
 class _FreeTextPreflight:
     parsed: Any
@@ -711,6 +817,8 @@ class GuidedDialogueService:
             "status": outcome["status"],
             "summary": outcome["summary"],
         }
+        if outcome.get("mood"):
+            receipt["mood"] = outcome["mood"]
         audit_target = None
         if event.target is not None:
             try:
@@ -1080,6 +1188,7 @@ class GuidedDialogueService:
                 event_id=existing.event_id,
                 status=existing.status,
                 summary=existing.summary,
+                mood=getattr(existing, "mood", None),
             )
         })
 
@@ -1506,6 +1615,81 @@ class GuidedDialogueService:
                 result.append(clue)
         return result
 
+    @staticmethod
+    def _landmark_evidence(session: GeoSession) -> dict[str, Any] | None:
+        """Read the optional validated landmark explanation from the session."""
+        evidence = session.model_evidence
+        if not isinstance(evidence, Mapping):
+            return None
+        landmark = evidence.get("landmark")
+        if not isinstance(landmark, Mapping):
+            return None
+        label = str(landmark.get("label") or "").strip()
+        iso = canonical_country_iso(str(landmark.get("country_iso") or ""))
+        if not label or not iso:
+            return None
+        try:
+            cosine = float(landmark.get("raw_cosine"))
+        except (TypeError, ValueError):
+            cosine = None
+        if cosine is not None and not math.isfinite(cosine):
+            cosine = None
+        city_id = str(landmark.get("city_id") or "").strip() or None
+        return {
+            "label": label,
+            "country_iso": iso,
+            "city_id": city_id,
+            "city_zh": str(landmark.get("city_zh") or "").strip() or None,
+            "raw_cosine": cosine,
+        }
+
+    @staticmethod
+    def _landmark_sentence(landmark: Mapping[str, Any], country_label: str) -> str:
+        city = str(landmark.get("city_zh") or "").strip()
+        place = f"{country_label}{city}" if city else country_label
+        return f"画面中的建筑是「{landmark.get('label')}」，所以这个地方是「{place}」"
+
+    @staticmethod
+    def _water_claim_answer(session: GeoSession) -> tuple[str, str]:
+        """回答“有没有检测到水体”，并把结果映射成小猫表情。"""
+        labels: list[str] = []
+        uncertain = False
+        for record in session.clues or []:
+            if not isinstance(record, Mapping):
+                continue
+            if str(record.get("dimension") or "") not in _WATER_CLUE_DIMENSIONS:
+                continue
+            value = str(record.get("value") or "").strip()
+            if not value or value in _NEGATIVE_WATER_VALUES:
+                continue
+            label = (
+                VALUE_LABELS.get(value)
+                or _WATER_SCENE_LABELS.get(value)
+                or ""
+            )
+            if label and label not in labels:
+                labels.append(label)
+            extra = record.get("extra") if isinstance(record.get("extra"), Mapping) else {}
+            trust = extra.get("trust") if isinstance(extra.get("trust"), Mapping) else {}
+            if trust.get("uncertain") is True:
+                uncertain = True
+        if labels:
+            detail = "、".join(labels[:3])
+            prefix = "画面中可能检测到水体" if uncertain else "检测到画面中有水体"
+            return (f"{prefix}（{detail}），和你说的一致。", "happy")
+        return ("画面里没有检测到明显的水体（湖泊、河流、海岸等）。", "sad")
+
+    @classmethod
+    def _landmark_claim_answer(cls, session: GeoSession) -> tuple[str, str]:
+        """回答“这像哪个地标建筑”，没有检测到就直接说明。"""
+        landmark = cls._landmark_evidence(session)
+        if landmark is None:
+            return ("画面里没有检测到明确的地标建筑。", "sad")
+        label = str(landmark.get("label") or "").strip()
+        city = str(landmark.get("city_zh") or "").strip()
+        suffix = f"，位于{city}附近" if city else ""
+        return (f"检测到地标建筑，可能是「{label}」{suffix}。", "happy")
+
     def _country_scores(
         self,
         state: Mapping[str, Any],
@@ -1603,7 +1787,7 @@ class GuidedDialogueService:
                 target,
                 score=payload.get("score"),
                 score_type=payload.get("score_type"),
-                reason="国家模型或规则证据",
+                reason=self._country_candidate_reason(payload, country),
             ))
             seen.add(iso)
 
@@ -1638,6 +1822,29 @@ class GuidedDialogueService:
                 str(item["target"].get("id") or ""),
             ))
         return self._merge_candidates(result, [])
+
+    @staticmethod
+    def _country_candidate_reason(
+        payload: Mapping[str, Any], country: Mapping[str, Any]
+    ) -> str:
+        """把候选国家的排序依据写成具体理由（避免“模型或规则证据”这类空话）。"""
+        labels: list[str] = []
+        for item in payload.get("matched_clues") or ():
+            if not isinstance(item, Mapping):
+                continue
+            label = _value_label(str(item.get("value") or "")).strip()
+            if label and label not in labels:
+                labels.append(label)
+            if len(labels) >= 2:
+                break
+        name = str(
+            country.get("name_zh") or country.get("name") or payload.get("iso") or ""
+        ).strip()
+        if labels:
+            return f"出现{'、'.join(labels)}线索，更可能是「{name}」"
+        if name:
+            return f"画面视觉与「{name}」参考图相似"
+        return "画面视觉与参考图相似"
 
     def _country_source_scopes(self, state: Mapping[str, Any]) -> tuple[str, ...]:
         confirmed = state.get("confirmed") or {}
@@ -2078,16 +2285,31 @@ class GuidedDialogueService:
                 clue_notes=ranked.get("clue_notes"),
                 rank_before=ranked.get("rank_before"),
                 rank_after=ranked.get("rank_after"),
-                reason=(
-                    "图片与多维线索融合"
-                    if (
-                        str(city_id) in evidence_city_ids
-                        or ranked.get("matched_clues")
-                        or ranked.get("fusion") is not None
-                    )
-                    else "图片城市排序"
+                reason=self._city_match_reason(
+                    ranked, str(city_id) in evidence_city_ids
                 ),
             )
+
+        landmark = self._landmark_evidence(session)
+        if landmark is not None:
+            landmark_iso = canonical_country_iso(str(landmark.get("country_iso") or ""))
+            city_id = str(landmark.get("city_id") or "").strip()
+            if landmark_iso in country_scopes and city_id:
+                try:
+                    row = rows[int(city_id)]
+                except (KeyError, TypeError, ValueError):
+                    row = None
+                if row is not None:
+                    target = self._city_target(row)
+                    add(
+                        target,
+                        score=landmark.get("raw_cosine"),
+                        score_type="landmark_match",
+                        reason=(
+                            f"画面中的建筑是「{landmark.get('label')}」，"
+                            f"所以这个地方是「{target.get('label')}」"
+                        ),
+                    )
 
         fallback = sorted(
             rows.values(),
@@ -2295,6 +2517,23 @@ class GuidedDialogueService:
             "说不清", "不清楚", "拿不准", "没法判断", "猜不出", "辨不清",
         ))
 
+    @staticmethod
+    def _is_help_request(text: str) -> bool:
+        """用户在求助/要提示，而不是给出新线索。"""
+        stripped = text.strip()
+        return bool(stripped) and any(token in stripped for token in _HELP_REQUEST_TOKENS)
+
+    @staticmethod
+    def _help_hint_message(state: Mapping[str, Any]) -> str:
+        hint = (
+            "可以补充这些线索：招牌或路牌上的文字、地标建筑（塔/桥/寺庙）、"
+            "建筑风格（红砖、尖顶、圆顶）、自然环境（湖泊、大海、雪山、森林、草原、沙漠），"
+            "也可以直接说你认为像哪个国家或城市，我来逐一核对。"
+        )
+        if isinstance(state.get("pending_question"), Mapping):
+            return f"先回答上面那个问题，我就能继续缩小范围。{hint}"
+        return hint
+
     @classmethod
     def _record_clue_question(
         cls,
@@ -2317,36 +2556,86 @@ class GuidedDialogueService:
             state["asked_question_ids"] = asked
 
     @staticmethod
-    def _evidence_rationale(clues: Sequence[Clue], top_iso: str | None) -> str:
+    def _city_match_reason(
+        ranked: Mapping[str, Any], has_place_evidence: bool
+    ) -> str:
+        """把城市排序的依据写成用户能看懂的具体理由。"""
+        labels: list[str] = []
+        for item in ranked.get("matched_clues") or ():
+            if not isinstance(item, Mapping):
+                continue
+            label = str(
+                item.get("value_label")
+                or _value_label(str(item.get("value") or ""))
+            ).strip()
+            if label and label not in labels:
+                labels.append(label)
+            if len(labels) >= 2:
+                break
+        if labels:
+            return f"画面视觉与参考图相似；线索匹配：{'、'.join(labels)}"
+        if has_place_evidence:
+            return "地名线索与画面视觉一致"
+        return "仅依据画面视觉相似度"
+
+    @staticmethod
+    def _evidence_rationale(
+        clues: Sequence[Clue],
+        top_iso: str | None,
+        landmark: Mapping[str, Any] | None = None,
+    ) -> str:
         """Label only trusted clues that actually matched the predicted country."""
 
         engine = ModelAwareEngine()
+        canonical_top = canonical_country_iso(top_iso or "")
+        if (
+            landmark is not None
+            and canonical_top
+            and canonical_country_iso(str(landmark.get("country_iso") or "")) == canonical_top
+        ):
+            country = next(
+                (item for item in engine.countries if item.get("iso") == canonical_top),
+                None,
+            )
+            country_label = str(
+                (country or {}).get("name_zh")
+                or (country or {}).get("name")
+                or canonical_top
+            )
+            return GuidedDialogueService._landmark_sentence(landmark, country_label)
         trusted = engine._trusted_clues(list(clues))
         if not trusted or not top_iso:
-            return "全图模型与线索融合首选一致"
+            return "仅依据画面视觉相似度"
         country = next(
             (item for item in engine.countries if item.get("iso") == top_iso),
             None,
         )
         if country is None:
-            return "全图模型与线索融合首选一致"
+            return "仅依据画面视觉相似度"
+        country_label = str(country.get("name_zh") or country.get("name") or top_iso)
         scored = engine._score_country(country, trusted, [])
-        labels: list[str] = []
+        parts: list[str] = []
         for item in (scored.matched_clues if scored is not None else []):
             if not isinstance(item, Mapping):
                 continue
             raw_value = str(item.get("value") or "")
+            dimension = str(item.get("dimension") or "")
             label = _value_label(raw_value)
-            if str(item.get("dimension") or "") == "place_name" and raw_value:
+            if dimension == "place_name" and raw_value:
                 resolved_iso = engine.resolve_country_key(raw_value)
                 resolved = engine._country_by_iso.get(resolved_iso or "")
                 if resolved:
                     label = str(resolved.get("name_zh") or resolved.get("name") or label)
-            if label and label not in labels:
-                labels.append(label)
-            if len(labels) >= 3:
+                phrase = f"识别到地名「{label}」"
+            else:
+                phrase = f"出现{label}文字"
+            if phrase not in parts:
+                parts.append(phrase)
+            if len(parts) >= 2:
                 break
-        return "可信线索：" + "、".join(labels) if labels else "全图模型与线索融合首选一致"
+        if not parts:
+            return "仅依据画面视觉相似度"
+        return f"{'，'.join(parts)}，因此判断更可能是「{country_label}」"
 
     @staticmethod
     def _guided_options(options: Any) -> list[dict[str, str]]:
@@ -2396,6 +2685,7 @@ class GuidedDialogueService:
         candidates: Sequence[Mapping[str, Any]],
         *,
         low_uncertainty: bool = False,
+        close_candidates: bool = False,
         rationale: str = "",
     ) -> dict[str, Any] | None:
         ordered = list(candidates)[:3]
@@ -2421,6 +2711,13 @@ class GuidedDialogueService:
             message = (
                 "已询问 3 个线索问题，当前证据仍不足以自动判断国家，也不会自动猜测。"
                 f"{reason}你可以从下方三个候选中手动选择一个并明确确认，或继续补充文字/重新上传。"
+            )
+        elif close_candidates:
+            # 分数接近时不能说“最可能是 X”：无文字照片往往就是这个状态。
+            joined = "、".join(f"「{option['label']}」" for option in options[:3])
+            message = (
+                f"当前候选非常接近（{joined}），分数差距不足以可靠区分{reason}。"
+                "请从下方三个候选中选择并明确确认，或补充文字/重新上传；不会自动猜测。"
             )
         else:
             message = (
@@ -2626,6 +2923,16 @@ class GuidedDialogueService:
                 for target in country_targets
             ]
             country_candidates = self._merge_candidates(proposed_countries, country_candidates)
+        landmark = self._landmark_evidence(session)
+        if landmark is not None and stage == "country":
+            landmark_iso = canonical_country_iso(str(landmark.get("country_iso") or ""))
+            sentence = self._landmark_sentence(
+                landmark, str(self._country_target(landmark_iso).get("label") or landmark_iso)
+            )
+            for item in country_candidates:
+                target = item.get("target") or {}
+                if canonical_country_iso(str(target.get("id") or "")) == landmark_iso:
+                    item["reason"] = sentence
         city_candidates = (
             self._city_candidates(state, session, clues, query=query, proposals=proposals)
             if stage == "city"
@@ -2646,7 +2953,11 @@ class GuidedDialogueService:
         action = None
         state["confidence_confirm_isos"] = []
         rationale = (
-            self._evidence_rationale(clues, str(confidence.get("top1_iso") or "") or None)
+            self._evidence_rationale(
+                clues,
+                str(confidence.get("top1_iso") or "") or None,
+                landmark,
+            )
             if confidence is not None else ""
         )
         if confidence is not None and not route_blocked:
@@ -2666,8 +2977,7 @@ class GuidedDialogueService:
                     kind="result",
                     message=(
                         f"高置信预测：{top.get('name_zh') or top.get('iso') or '候选国家'}。"
-                        f"{rationale}。这是模型候选排序，不是已确认地点；"
-                        "你可以直接确认，或选择其他候选继续定位。"
+                        f"{rationale}。"
                     ),
                     payload={
                         "stage": stage,
@@ -2680,7 +2990,10 @@ class GuidedDialogueService:
                 )
                 country_candidates = routed_candidates
             elif tier == "medium":
-                question = self._confirm_question(routed_candidates, rationale=rationale)
+                close = not bool(confidence.get("leader_changed"))
+                question = self._confirm_question(
+                    routed_candidates, close_candidates=close, rationale=rationale
+                )
                 if question is not None:
                     state["pending_question"] = question
                     state["confidence_confirm_isos"] = confirm_isos
@@ -2787,7 +3100,10 @@ class GuidedDialogueService:
             clue_id = str(question.get("clue_id") or "")
             for record in state.get("clues") or []:
                 if isinstance(record, Mapping) and str(record.get("id")) == clue_id:
-                    return str(record.get("status") or "") == "pending"
+                    return (
+                        str(record.get("status") or "") == "pending"
+                        and self._is_reviewable_clue(record)
+                    )
             return False
         asked = {str(item) for item in state.get("asked_question_ids") or []}
         if question_id in asked:
@@ -2884,6 +3200,31 @@ class GuidedDialogueService:
             "options": None,
         }
 
+    @staticmethod
+    def _is_reviewable_clue(record: Mapping[str, Any]) -> bool:
+        """过滤没有定位价值的线索，避免拿数字/单字母打扰用户。"""
+        dimension = str(record.get("dimension") or "")
+        value = str(record.get("value") or "")
+        extra = record.get("_extra")
+        if not isinstance(extra, Mapping):
+            extra = record.get("extra")
+        if isinstance(extra, Mapping) and extra.get("literal_kind") == "place_search_term":
+            # 用户口述的地名只用于召回，不是画面观察，不弹核对框。
+            return False
+        if dimension == "language":
+            return value not in _UNREVIEWABLE_LANGUAGE_VALUES
+        if dimension in _INFORMATIVE_TEXT_DIMENSIONS:
+            return _is_informative_text(value)
+        return True
+
+    @staticmethod
+    def _is_public_clue(record: Mapping[str, Any]) -> bool:
+        """用户自己录入的线索始终展示；机器线索只保留有信息量的部分。"""
+        source = str(record.get("source") or "").strip().lower()
+        if source == "user" or source.startswith("guided_user"):
+            return True
+        return GuidedDialogueService._is_reviewable_clue(record)
+
     def _ensure_question(
         self,
         state: dict[str, Any],
@@ -2923,13 +3264,19 @@ class GuidedDialogueService:
         pending_clues = [
             dict(record)
             for record in state.get("clues") or []
-            if isinstance(record, Mapping) and str(record.get("status") or "") == "pending"
+            if isinstance(record, Mapping)
+            and str(record.get("status") or "") == "pending"
+            and self._is_reviewable_clue(record)
         ]
         pending_clues.sort(key=lambda item: (
             _CLUE_PRIORITY.get(str(item.get("dimension") or ""), 99),
             -float(item.get("confidence") or 0.0),
             str(item.get("id") or ""),
         ))
+        if pending_clues and str(pending_clues[0].get("dimension") or "") == "signage":
+            question = _signage_group_question(pending_clues)
+            state["pending_question"] = question
+            return question
         for record in pending_clues:
             clue_id = str(record.get("id") or "")
             if not clue_id:
@@ -3111,19 +3458,49 @@ class GuidedDialogueService:
                 continue
             if str(record.get("status") or "pending") == status:
                 return self._outcome(state, False, "unchanged", "该线索状态没有变化。")
-            updated = dict(record)
-            updated["status"] = status
-            if status == "confirmed":
-                restored_extra = dict(updated.get("_extra") or {})
-                restored_extra.pop("ranking_suspended", None)
-                updated["_extra"] = restored_extra
-            state["clues"] = [
-                updated if isinstance(item, Mapping) and str(item.get("id")) == str(clue_id) else item
-                for item in state["clues"]
-            ]
+            # 「韩语」这类语言判断是针对整张照片的结论：同一文字体系会在多块招牌
+            # 上重复出现（每次 OCR 行生成一条线索）。用户确认/否定一次后，同类
+            # 语言线索一并落定，避免逐条重复追问“这是韩语吗”。
+            # 招牌文字同理：整张照片的招牌原文已合并成一次整体核对，确认后
+            # 所有待核对的招牌文字一起落定，不再逐条追问。
+            dimension = str(record.get("dimension") or "")
+            value = str(record.get("value") or "")
+            group_language = dimension == "language" and bool(value)
+            group_signage = dimension == "signage"
+            updated_records: list[Any] = []
+            for item in state["clues"]:
+                if not isinstance(item, Mapping):
+                    updated_records.append(item)
+                    continue
+                is_target = str(item.get("id")) == str(clue_id)
+                same_language = (
+                    group_language
+                    and str(item.get("dimension") or "") == dimension
+                    and str(item.get("value") or "") == value
+                    and str(item.get("status") or "pending") == "pending"
+                )
+                same_signage = (
+                    group_signage
+                    and str(item.get("dimension") or "") == "signage"
+                    and str(item.get("status") or "pending") == "pending"
+                )
+                if not is_target and not same_language and not same_signage:
+                    updated_records.append(item)
+                    continue
+                updated = dict(item)
+                updated["status"] = status
+                if status == "confirmed":
+                    restored_extra = dict(updated.get("_extra") or {})
+                    restored_extra.pop("ranking_suspended", None)
+                    updated["_extra"] = restored_extra
+                updated_records.append(updated)
+            state["clues"] = updated_records
             self._refresh_derived_proposals(state)
             state["pending_question"] = None
             self._refresh_conflict(state)
+            if group_signage:
+                message = "已确认全部招牌文字。" if status == "confirmed" else "已否定全部招牌文字。"
+                return self._outcome(state, True, "applied", message)
             label = "已确认" if status == "confirmed" else "已否定"
             return self._outcome(state, True, "applied", f"线索{label}。")
         raise GuidedValidationError("未知线索 ID")
@@ -3355,6 +3732,23 @@ class GuidedDialogueService:
         parsed = preflight.parsed if preflight is not None else self.parser.parse(
             text, pending=pending
         )
+        # 纯求助/要提示（且没有携带任何新线索）直接给可用线索清单，不记为线索。
+        if (
+            self._is_help_request(text)
+            and not parsed.clues
+            and not parsed.place_mentions
+        ):
+            return self._outcome(state, False, "unrecognized", self._help_hint_message(state))
+        water_claim = any(
+            str(raw.get("dimension") or "") in _WATER_CLUE_DIMENSIONS
+            for raw in parsed.clues
+            if isinstance(raw, Mapping)
+        )
+        landmark_claim = _LANDMARK_CLAIM_RE.search(text) is not None
+        # “这像一座地标建筑”这类纯询问：直接回答地标检测结果，不落成地名线索。
+        if landmark_claim and not parsed.clues:
+            summary, mood = self._landmark_claim_answer(session)
+            return self._outcome(state, False, "applied", summary, mood=mood)
         added: list[str] = []
         parsed_answer = bool(
             pending_state is not None
@@ -3382,10 +3776,21 @@ class GuidedDialogueService:
         duplicate_evidence = False
         previous_text = str(state.get("last_text") or "")
 
-        # Persist every literal search term as a display-only clue even when the
-        # LLM supplied the mention without a separate signage clue.
+        # Persist every literal search term as a display-only place clue even when the
+        # LLM supplied the mention without a separate signage clue. 用户陈述的地名
+        # 只是召回提示，不能当成"照片里出现的招牌文字"去核对。
         for mention in parsed.place_mentions:
+            cleaned: list[str] = []
             for term in mention.search_terms:
+                text = _strip_claim_hedge(str(term))
+                if text and text not in cleaned:
+                    cleaned.append(text)
+            # "云南"/"中国" 是 "中国云南" 的子串，只保留最完整的一条，避免重复打扰。
+            terms = [
+                term for term in cleaned
+                if not any(term != other and term in other for other in cleaned)
+            ]
+            for term in terms:
                 normalized = normalize_place_text(term)
                 if not normalized:
                     continue
@@ -3426,7 +3831,7 @@ class GuidedDialogueService:
                     "place_quote": mention.quote,
                 }
                 parsed.clues.append({
-                    "dimension": "signage",
+                    "dimension": "place_name",
                     "value": term[:64],
                     "confidence": 0.75,
                     "evidence": mention.quote[:200],
@@ -3512,7 +3917,10 @@ class GuidedDialogueService:
             state["pending_question"] = None
             effective = True
         if not effective:
-            if duplicate_evidence or (previous_text and text == previous_text):
+            has_clue_content = bool(parsed.clues or parsed.place_mentions)
+            if has_clue_content and (
+                duplicate_evidence or (previous_text and text == previous_text)
+            ):
                 return self._outcome(
                     state,
                     False,
@@ -3530,7 +3938,8 @@ class GuidedDialogueService:
                 state,
                 False,
                 "unrecognized",
-                "没有识别到新的目录证据、地点检索结果或修正计划。",
+                "这条我还没能对应到目录里的地点。再给我一点画面细节吧："
+                "招牌或路牌文字、建筑风格（红砖/尖顶/圆顶），或者山水、地标建筑都可以。",
             )
         state["conflict"] = conflict
         state["pending_correction"] = correction
@@ -3573,10 +3982,17 @@ class GuidedDialogueService:
         elif added:
             summary = "已记录文字线索；暂未匹配城市，可补充城市、区名或附近地标。"
         else:
-            summary = "没有识别到新的目录证据或地点提议。"
+            summary = "已记下这条细节，但还没对上具体地点；可以再补充城市、区名或附近地标。"
         if preflight is not None and preflight.notice and resolution is None:
             summary = f"{preflight.notice} {summary}".strip()
-        return self._outcome(state, True, "applied", summary)
+        mood: str | None = None
+        # 用户提供了水体/地标线索时，先回答检测结果，而不是通用记录话术。
+        if correction is None and conflict is None:
+            if water_claim:
+                summary, mood = self._water_claim_answer(session)
+            elif landmark_claim:
+                summary, mood = self._landmark_claim_answer(session)
+        return self._outcome(state, True, "applied", summary, mood=mood)
 
     @staticmethod
     def _literal_ocr_text(record: Mapping[str, Any]) -> str:
@@ -3867,6 +4283,27 @@ class GuidedDialogueService:
             "extra": {"parser": "guided_answer"},
         })
         record["_origin"] = "guided_user"
+        if dimension == "language":
+            # 用户亲自作答的语言判断就是最终结论：OCR 往往已在多块招牌上重复
+            # 记录同一种语言，这里直接一并确认，避免紧接着又回问一次
+            # “我们初步判断这是韩语，准确吗”。
+            record["status"] = "confirmed"
+            existing = next(
+                (
+                    item for item in state.get("clues") or []
+                    if isinstance(item, Mapping)
+                    and str(item.get("dimension") or "") == "language"
+                    and str(item.get("value") or "") == value
+                ),
+                None,
+            )
+            if existing is not None:
+                return self._apply_clue_status(state, str(existing.get("id") or ""), "confirmed")
+            state.setdefault("clues", []).append(record)
+            self._refresh_derived_proposals(state)
+            state["pending_question"] = None
+            self._refresh_conflict(state)
+            return self._outcome(state, True, "applied", "已按你的回答确认语言线索；没有确认任何地点。")
         for item in state.get("clues") or []:
             if isinstance(item, Mapping) and item.get("dimension") == dimension and str(item.get("value")) == value:
                 return self._outcome(state, False, "unchanged", "该回答已记录。")
@@ -4045,8 +4482,18 @@ class GuidedDialogueService:
         effective: bool,
         status: str,
         summary: str,
+        *,
+        mood: str | None = None,
     ) -> dict[str, Any]:
-        return {"state": state, "effective": effective, "status": status, "summary": summary}
+        outcome: dict[str, Any] = {
+            "state": state,
+            "effective": effective,
+            "status": status,
+            "summary": summary,
+        }
+        if mood:
+            outcome["mood"] = mood
+        return outcome
 
     def _check_question_reference(
         self,
@@ -4081,7 +4528,11 @@ class GuidedDialogueService:
         if isinstance(pending, Mapping) and str(pending.get("kind") or "") == "review_clue":
             return True
         for record in state.get("clues") or []:
-            if isinstance(record, Mapping) and str(record.get("status") or "pending") == "pending":
+            if (
+                isinstance(record, Mapping)
+                and str(record.get("status") or "pending") == "pending"
+                and self._is_reviewable_clue(record)
+            ):
                 return True
         return False
 
@@ -4831,6 +5282,11 @@ class GuidedDialogueService:
             value = str(row.get("value") or "")
             if not dimension or not value:
                 return
+            # 楼层号、电话、价格、单字母等机器识别的碎片不进入公开观察列表：
+            # 它们既不该占用核对队列，也会让“仍有待核对线索”永久成立从而
+            # 锁住候选列表。用户自己录入的线索始终保留。
+            if not GuidedDialogueService._is_public_clue(row):
+                return
             key = (
                 dimension,
                 value,
@@ -4896,6 +5352,32 @@ class GuidedDialogueService:
             raise GuidedNotFound("会话不存在")
         state = prepared.state
         confirmed = state.get("confirmed") or {}
+        # 城市候选统一补中文名；确认话术里的原名同步替换为中文，失败时保留原名。
+        city_targets = [
+            item.get("target")
+            for item in prepared.candidates
+            if isinstance(item, Mapping)
+            and isinstance(item.get("target"), dict)
+            and item["target"].get("level") == "city"
+        ]
+        confirmed_city = confirmed.get("city") if isinstance(confirmed, Mapping) else None
+        if isinstance(confirmed_city, dict) and confirmed_city.get("level") == "city":
+            city_targets.append(confirmed_city)
+        localized = localize_city_targets(city_targets) if city_targets else []
+        pending_question = state.get("pending_question")
+        if localized:
+            if isinstance(pending_question, Mapping):
+                message = str(pending_question.get("message") or "")
+                for original, zh in localized:
+                    if original in message:
+                        message = message.replace(original, zh)
+                pending_question = {**pending_question, "message": message}
+            if prepared.action is not None:
+                action_message = prepared.action.message
+                for original, zh in localized:
+                    if original in action_message:
+                        action_message = action_message.replace(original, zh)
+                prepared.action.message = action_message
         dialogue = GuidedDialogueModel(
             version=DIALOGUE_VERSION,
             revision=revision,
@@ -4936,8 +5418,9 @@ class GuidedDialogueService:
                 if isinstance(item, Mapping)
                 and item.get("id")
                 and item.get("dimension")
+                and self._is_public_clue(item)
             ],
-            pending_question=_question_model(state.get("pending_question")),
+            pending_question=_question_model(pending_question),
         )
         score_models = [
             CountryScoreModel(**score.to_dict())

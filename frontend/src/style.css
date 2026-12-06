@@ -1823,118 +1823,6 @@ textarea.chat-input {
   cursor: not-allowed;
 }
 
-/* ---------- locked / diagnostic reference panel ---------- */
-
-.reference-panel {
-  flex-shrink: 0;
-  margin-top: 0;
-  border-top: 0;
-  padding-top: 0;
-  color: var(--ink-soft);
-  font-size: 14px;
-  font-weight: 400;
-  line-height: 20px;
-}
-.reference-title {
-  margin-bottom: 4px;
-  color: var(--ink);
-  font-size: 15px;
-  line-height: 22px;
-  font-weight: 600;
-}
-.reference-disclaimer {
-  margin-bottom: 7px;
-  color: var(--faint);
-  font-size: 13px;
-  font-weight: 400;
-  line-height: 20px;
-}
-.reference-empty {
-  color: var(--muted);
-  font-size: 13px;
-  font-weight: 400;
-  line-height: 20px;
-}
-.reference-subtitle {
-  margin: 8px 0 5px;
-  color: var(--muted);
-  font-family: var(--font-mono);
-  font-size: 13px;
-  line-height: 20px;
-  font-weight: 400;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-}
-.reference-list {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  list-style: none;
-}
-.reference-item {
-  padding: 5px 7px;
-  border-left: 1px solid var(--blue-line);
-  background: rgba(255, 255, 255, 0.018);
-}
-.reference-line {
-  display: flex;
-  justify-content: space-between;
-  gap: 8px;
-}
-.reference-place {
-  color: var(--ink-soft);
-  font-weight: 500;
-}
-.reference-cosine {
-  color: var(--faint);
-  font-family: var(--font-mono);
-  font-size: 13px;
-  font-weight: 400;
-  line-height: 20px;
-  white-space: nowrap;
-}
-.reference-meta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  color: var(--faint);
-  font-family: var(--font-mono);
-  font-size: 13px;
-  font-weight: 400;
-  line-height: 20px;
-}
-.reference-id {
-  opacity: 1;
-}
-.reference-regions {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-.reference-region {
-  display: flex;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 13px;
-  font-weight: 400;
-  line-height: 20px;
-}
-.reference-region-meta {
-  color: var(--faint);
-  font-family: var(--font-mono);
-  font-size: 13px;
-  font-weight: 400;
-  line-height: 20px;
-  text-align: right;
-}
-.reference-semantics {
-  margin-top: 7px;
-  color: var(--faint);
-  font-size: 13px;
-  font-weight: 400;
-  line-height: 20px;
-}
-
 /* ---------- image viewer ---------- */
 
 .image-viewer {
@@ -2131,6 +2019,32 @@ textarea.chat-input {
   border-radius: var(--radius-sm);
   background: #05090b;
   cursor: crosshair;
+}
+.viewer-image-fallback {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 24px;
+  color: var(--muted);
+  background: #05090b;
+  text-align: center;
+}
+.viewer-image-retry {
+  padding: 6px 14px;
+  border: 1px solid var(--amber-line);
+  border-radius: var(--radius-xs);
+  background: var(--amber-soft);
+  color: var(--amber-bright);
+  font-size: 13px;
+  cursor: pointer;
+}
+.viewer-image-retry:hover {
+  border-color: var(--amber);
 }
 .viewer-image-wrap.dragging {
   cursor: grabbing;
@@ -3402,24 +3316,6 @@ textarea.chat-input {
 }
 .evidence-section--clues .clue-overview {
   padding-top: 1px;
-}
-.evidence-section--references .candidate-panel.embedded {
-  padding: 0;
-  margin: 0;
-  overflow: visible;
-  border: 0;
-  background: transparent;
-  box-shadow: none;
-}
-.evidence-section--references .reference-panel {
-  margin-top: 0;
-  border-top: 0;
-  padding-top: 0;
-  color: var(--ink-soft);
-}
-.evidence-section--references .reference-item,
-.evidence-section--references .reference-region {
-  background: rgba(255, 255, 255, 0.018);
 }
 
 /* collapsed chips */

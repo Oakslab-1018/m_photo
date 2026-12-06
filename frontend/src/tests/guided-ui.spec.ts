@@ -566,7 +566,7 @@ describe('GuidedDialoguePanel candidate phase', () => {
     expect(html).toContain('按匹配度排序')
     expect(html).toContain('匹配度不是概率。')
     expect(html).toContain('线索匹配候选')
-    expect(html).toContain('文字匹配 0.900（不是概率）')
+    expect(html).toContain('图文匹配程度：高')
     expect(html).not.toContain('候选可信度前五')
   })
 })

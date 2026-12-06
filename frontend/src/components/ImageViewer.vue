@@ -63,6 +63,23 @@ const naturalWidth = ref(0)
 const naturalHeight = ref(0)
 // 100% 时图片实际像素相对于原图的缩放比例（contain 适配）
 const fitScale = ref(1)
+/** 图片请求失败时给出可重试的提示，避免查看器只剩一块黑屏。 */
+const imageFailed = ref(false)
+const imageRetry = ref(0)
+const imageSrc = computed(() => {
+  if (!props.imageUrl) return undefined
+  if (!imageRetry.value) return props.imageUrl
+  const separator = props.imageUrl.includes('?') ? '&' : '?'
+  return `${props.imageUrl}${separator}retry=${imageRetry.value}`
+})
+
+watch(
+  () => props.imageUrl,
+  () => {
+    imageFailed.value = false
+    imageRetry.value = 0
+  },
+)
 
 const hasReport = computed(() => props.regionReports.length > 0 || props.regionRequests.length > 0)
 
@@ -107,6 +124,14 @@ const viewerTip = computed(() => {
   return '单击照片选择要分析的位置。'
 })
 const reportBox = computed(() => selectedReport.value?.bbox_norm ?? null)
+const landmarkInfo = computed(() => selectedReport.value?.landmark ?? null)
+const landmarkPolygon = computed(() => {
+  const points = landmarkInfo.value?.contour ?? []
+  if (points.length < 3) return ''
+  return points
+    .map((point) => (point[0] * 100).toFixed(3) + ',' + (point[1] * 100).toFixed(3))
+    .join(' ')
+})
 const focusedBox = computed(() => clueRegionBox(props.focusedClue))
 const focusedClueLabel = computed(() => {
   const source = props.focusedClue ? clueSourceLabel(props.focusedClue) : ''
@@ -139,6 +164,14 @@ function boxStyle(bbox: { x: number; y: number; w: number; h: number } | null): 
     top: String(bbox.y * 100) + '%',
     width: String(bbox.w * 100) + '%',
     height: String(bbox.h * 100) + '%',
+  }
+}
+
+function landmarkTagStyle(bbox: { x: number; y: number } | null): Record<string, string> {
+  if (!bbox) return {}
+  return {
+    left: String(bbox.x * 100) + '%',
+    top: String(bbox.y * 100) + '%',
   }
 }
 
@@ -175,6 +208,7 @@ function scrollToFocusedClue(): void {
 }
 
 async function onImageLoad(): Promise<void> {
+  imageFailed.value = false
   const image = imageRef.value
   naturalWidth.value = image?.naturalWidth ?? 0
   naturalHeight.value = image?.naturalHeight ?? 0
@@ -182,6 +216,15 @@ async function onImageLoad(): Promise<void> {
   zoom.value = 1
   await nextTick()
   scrollToFocusedClue()
+}
+
+function onImageError(): void {
+  imageFailed.value = true
+}
+
+function retryImage(): void {
+  imageFailed.value = false
+  imageRetry.value += 1
 }
 
 function pointFromEvent(event: MouseEvent): Point | null {
@@ -470,13 +513,28 @@ onBeforeUnmount(() => {
             <div class="viewer-stage" :style="stageStyle">
               <img
                 ref="imageRef"
-                :src="imageUrl ?? undefined"
+                :src="imageSrc"
                 alt="上传图片大图"
                 @load="onImageLoad"
+                @error="onImageError"
                 @mousedown="onMouseDown"
                 @click="onImageClick"
               >
               <div class="viewer-markers">
+                <svg
+                  v-if="landmarkPolygon"
+                  class="landmark-contour"
+                  viewBox="0 0 100 100"
+                  preserveAspectRatio="none"
+                  aria-hidden="true"
+                >
+                  <polygon :points="landmarkPolygon" />
+                </svg>
+                <span
+                  v-if="landmarkInfo && landmarkInfo.bbox_norm"
+                  class="landmark-tag"
+                  :style="landmarkTagStyle(landmarkInfo.bbox_norm)"
+                >{{ landmarkInfo.label }}</span>
                 <span
                   v-for="(point, index) in clickPoints"
                   :key="`point-${point.x}-${point.y}-${index}`"
@@ -525,6 +583,13 @@ onBeforeUnmount(() => {
                 </span>
               </div>
             </div>
+            <div v-if="!imageUrl" class="viewer-image-fallback">
+              <p>暂无照片可显示</p>
+            </div>
+            <div v-else-if="imageFailed" class="viewer-image-fallback">
+              <p>图片加载失败，请重新加载。</p>
+              <button type="button" class="viewer-image-retry" @click.stop="retryImage">重新加载</button>
+            </div>
           </div>
           <div class="viewer-status" :class="statusKind">
             {{ status }}
@@ -559,6 +624,42 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.landmark-contour {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.landmark-contour polygon {
+  fill: rgba(232, 163, 61, 0.12);
+  stroke: var(--amber);
+  stroke-width: 2.4;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+}
+
+.landmark-tag {
+  position: absolute;
+  z-index: 4;
+  padding: 2px 6px;
+  transform: translateY(calc(-100% - 4px));
+  border: 1px solid var(--amber-line);
+  border-radius: 3px;
+  background: rgba(10, 15, 18, 0.9);
+  color: var(--amber);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 20px;
+  white-space: nowrap;
+  pointer-events: none;
+  backdrop-filter: blur(6px);
+}
+
 .focused-clue-box {
   position: absolute;
   z-index: 3;

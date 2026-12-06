@@ -43,9 +43,9 @@ class ClimateAnalyzer(BaseAnalyzer):
             confidence = 0.5
             evidence = "暖干色调、植被少，推测干旱/半干旱气候"
         else:
-            value = "temperate"
-            confidence = 0.3
-            evidence = "综合特征倾向温带气候"
+            # 「温带」覆盖全球大部分地区，给不出任何直观区分；判断不出
+            # 具体气候带时不产出线索。
+            return []
 
         return [
             Clue(

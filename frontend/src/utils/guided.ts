@@ -58,7 +58,7 @@ const LOCALIZED_DIMENSION_PATTERN = Object.values({
   road: '道路词汇',
   driving_side: '通行方向',
   terrain: '地形词汇',
-  waterbody: '水体词汇',
+  waterbody: '水体',
   vegetation: '植被类型',
   building: '建筑风格',
   vehicle: '车辆特征',
@@ -177,7 +177,7 @@ export function guidedStepState(
   return 'pending'
 }
 
-/** Human-readable target label; city titles follow the all-Chinese policy. */
+/** Human-readable target label; city titles show 原名（中文）when both exist. */
 export function targetLabel(target: LocationTarget | null | undefined): string {
   if (target?.level === 'city') return displayCityName(target)
   const label = typeof target?.label === 'string' ? target.label.trim() : ''
@@ -691,7 +691,7 @@ export function guidedCandidateComposition(
 function scoreTypeLabel(scoreType: string | null | undefined): string {
   switch ((scoreType ?? '').trim()) {
     case 'city_text_cosine':
-      return '文字匹配'
+      return '图文匹配'
     case 'city_reference_hybrid':
       return '参考图匹配'
     case 'city_clue_fusion':
@@ -699,6 +699,8 @@ function scoreTypeLabel(scoreType: string | null | undefined): string {
     case 'city_scene_clue_fusion':
     case 'city_scene_model_similarity':
       return '综合匹配'
+    case 'landmark_match':
+      return '地标匹配'
     default:
       return '匹配'
   }
@@ -847,6 +849,29 @@ export function guidedCityClueImpactSummary(candidate: LocationCandidate): strin
   return parts.join(' · ')
 }
 
+/**
+ * 不同来源的分数标尺不同：国家/城市的图像余弦通常只有 0.15–0.25，
+ * 图文匹配在 0.2–0.3，融合分则接近 0–1。分类型标定才能给出合理的五档描述。
+ */
+const MATCH_LEVEL_SCALES: Record<string, readonly [number, number, number, number]> = {
+  cosine: [0.245, 0.21, 0.185, 0.165],
+  hybrid_rank: [0.245, 0.21, 0.185, 0.165],
+  city_text_cosine: [0.3, 0.26, 0.22, 0.18],
+  city_reference_hybrid: [0.3, 0.26, 0.22, 0.18],
+  landmark_match: [0.32, 0.28, 0.24, 0.2],
+}
+const DEFAULT_MATCH_LEVEL_SCALE = [0.7, 0.55, 0.4, 0.25] as const
+
+/** 把连续匹配分映射为五档中文描述，避免展示容易误解为概率的小数。 */
+export function matchLevel(score: number, scoreType?: string | null): string {
+  const scale = (scoreType && MATCH_LEVEL_SCALES[scoreType]) || DEFAULT_MATCH_LEVEL_SCALE
+  if (score >= scale[0]) return '高'
+  if (score >= scale[1]) return '较高'
+  if (score >= scale[2]) return '中'
+  if (score >= scale[3]) return '较低'
+  return '低'
+}
+
 /** Never turn missing provenance or a missing score into a fabricated probability. */
 export function candidateScoreLabel(candidate: LocationCandidate): string {
   const cityImpact = candidate.target.level === 'city'
@@ -856,7 +881,7 @@ export function candidateScoreLabel(candidate: LocationCandidate): string {
   const score = candidate.score
   const scoreText =
     typeof score === 'number' && Number.isFinite(score)
-      ? `${scoreTypeLabel(candidate.score_type)} ${score.toFixed(3)}（不是概率）`
+      ? `${scoreTypeLabel(candidate.score_type)}程度：${matchLevel(score, candidate.score_type)}`
       : ''
   if (candidate.selection_basis === 'user_text') {
     return scoreText

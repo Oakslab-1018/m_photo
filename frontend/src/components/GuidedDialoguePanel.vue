@@ -379,15 +379,15 @@ const latestAssistantMessage = computed(() => {
 })
 const composerHint = computed(() => {
   if (isResolved.value) {
-    return '还可以补充线索；新增线索会重新核对，不会改变已确认结果。'
+    return '还可以继续告诉机器人线索；新增线索会重新核对，不会改变已确认结果。'
   }
   if (!props.candidatesUnlocked) {
-    return '输入照片里的细节，如河边、红砖建筑、招牌文字；不会自动确认地点。'
+    return '告诉机器人照片里的细节，如河边、红砖建筑、招牌文字；不会自动确认地点。'
   }
   if (stage.value === 'country') {
-    return '输入照片里的细节，或直接输入国家/地区、店名；不会自动确认地点。'
+    return '告诉机器人照片里的细节，或直接输入国家/地区、店名；不会自动确认地点。'
   }
-  return '输入照片里的细节，或直接输入城市名、路牌；不会自动确认地点。'
+  return '告诉机器人照片里的细节，或直接输入城市名、路牌；不会自动确认地点。'
 })
 const latestReceiptText = computed(() => safeGuidedReceipt(props.receipt?.summary))
 const receiptStatusText = computed(() => {
@@ -420,6 +420,72 @@ const composerStatusText = computed(() => {
     ? `助手：${submissionReceiptText.value}`
     : '已收到。'
 })
+
+/** 线索机器人：把输入区变成一个可以点开对话的助手。 */
+const assistantOpen = ref(false)
+const clueChips = [
+  '画面里有招牌或路牌文字',
+  '这像一座地标建筑',
+  '画面里有山水或湖泊',
+  '帮我看看还有什么线索',
+]
+const assistantGreeting = computed(() => {
+  if (isResolved.value) {
+    return '地点已经确认啦。还想核对什么细节，我继续帮你补充。'
+  }
+  if (pendingQuestion.value) {
+    return '先回答这个问题，我就能继续帮你缩小范围。'
+  }
+  return '我是线索机器人。看到的文字、建筑风格、山水，都可以告诉我，我帮你一起找线索。'
+})
+
+function applyClueChip(text: string): void {
+  composerText.value = text
+  assistantOpen.value = true
+  void nextTick(() => searchInputRef.value?.focus())
+}
+
+/** 对话气泡里的回复：去掉「草稿已保留」这类表单提示，保持口语化。 */
+const assistantReplyText = computed(() => {
+  const submission = props.freeTextSubmission
+  if (!submission) return ''
+  if (submission.status === 'pending') return '让我看看这张照片…'
+  if (submission.status === 'failed') {
+    return safeGuidedText(submission.error).trim() || '这条我没处理成功，再试一次？'
+  }
+  if (submission.status === 'unconfirmed') {
+    return safeGuidedText(submission.error).trim() || '没收到确认，请再试一次。'
+  }
+  // 没识别出线索（含用户要提示）：receipt.summary 会作为 error 走上面的 failed 分支原样展示。
+  if (submission.status === 'unchanged') {
+    return '这条线索之前记下啦，换个说法或再补充点细节？'
+  }
+  if (submissionReceiptText.value) {
+    const mood = submission.receipt?.mood
+    // 水体/地标检测属于直接回答，不加「已记下」前缀。
+    if (mood === 'happy' || mood === 'sad') return submissionReceiptText.value
+    return `已记下：${submissionReceiptText.value}`
+  }
+  return '收到，我记下了。'
+})
+
+/** 机器人表情：肯定→开心，否定→沮丧，思考中→苦恼。 */
+const catMood = computed<'neutral' | 'happy' | 'sad' | 'think'>(() => {
+  const submission = props.freeTextSubmission
+  if (busy.value || submission?.status === 'pending') return 'think'
+  const mood = submission?.receipt?.mood
+  if (mood === 'happy' || mood === 'sad' || mood === 'think') return mood
+  if (submission?.status === 'failed' || submission?.status === 'unconfirmed') return 'sad'
+  return 'neutral'
+})
+
+watch(
+  () => props.freeTextSubmission?.status,
+  (status) => {
+    // 收到回答后自动展开对话，让助手的回应看得见。
+    if (status) assistantOpen.value = true
+  },
+)
 
 /** Scroll only the guided panel; never scroll the document or a candidate card. */
 function scrollPanelTo(target: HTMLElement | null): void {
@@ -998,9 +1064,146 @@ watch(stage, (nextStage, previousStage) => {
         补充线索
       </label>
 
+      <div class="guided-pet" :class="{ 'is-open': assistantOpen }">
+        <div class="guided-pet-row">
+          <span v-if="!assistantOpen" class="guided-pet-hint" aria-hidden="true">
+            点我找线索
+          </span>
+          <button
+            type="button"
+            class="guided-pet-btn"
+            :class="{ 'is-open': assistantOpen }"
+            :aria-expanded="assistantOpen"
+            aria-controls="guided-agent-chat"
+            :title="assistantOpen ? '收起线索机器人' : '和线索机器人聊聊'"
+            @click="assistantOpen = !assistantOpen"
+          >
+            <svg class="guided-pet-cat" viewBox="0 0 140 128" aria-hidden="true">
+              <defs>
+                <!-- 机身渐变 -->
+                <linearGradient id="svgBotBodyGrad" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stop-color="#ffffff" />
+                  <stop offset="70%" stop-color="#f4f8fb" />
+                  <stop offset="100%" stop-color="#e2eaf1" />
+                </linearGradient>
+                <!-- 面屏渐变 -->
+                <linearGradient id="svgBotScreenGrad" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stop-color="#4a5462" />
+                  <stop offset="100%" stop-color="#333b47" />
+                </linearGradient>
+                <!-- 金属耳片 / 脚部渐变 -->
+                <linearGradient id="svgBotMetalGrad" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stop-color="#a3b0bc" />
+                  <stop offset="100%" stop-color="#7c8a98" />
+                </linearGradient>
+              </defs>
+
+              <!-- 地面投影 -->
+              <ellipse cx="70" cy="119" rx="33" ry="4" fill="#000000" opacity="0.12" />
+
+              <g class="guided-pet-body">
+                <!-- 脚（位于机身下方） -->
+                <ellipse cx="56" cy="106" rx="11" ry="6" fill="url(#svgBotMetalGrad)" stroke="#4c5864" stroke-width="2.4" />
+                <ellipse cx="84" cy="106" rx="11" ry="6" fill="url(#svgBotMetalGrad)" stroke="#4c5864" stroke-width="2.4" />
+
+                <!-- 两侧金属耳片（先画，机身盖住内缘） -->
+                <circle cx="29" cy="60" r="12" fill="url(#svgBotMetalGrad)" stroke="#4c5864" stroke-width="3" />
+                <circle cx="111" cy="60" r="12" fill="url(#svgBotMetalGrad)" stroke="#4c5864" stroke-width="3" />
+
+                <!-- 机身 -->
+                <rect x="30" y="21" width="80" height="84" rx="30" fill="url(#svgBotBodyGrad)" stroke="#4c5864" stroke-width="3" />
+                <!-- 机身高光 -->
+                <path d="M45 34 Q52 25 66 24" fill="none" stroke="#ffffff" stroke-width="5" stroke-linecap="round" opacity="0.85" />
+                <!-- 底部阴影 -->
+                <path d="M40 92 Q70 104 100 92" fill="none" stroke="#cfdae4" stroke-width="3" stroke-linecap="round" opacity="0.7" />
+                <!-- 胸口面板缝线 -->
+                <path d="M55 68 L55 82 L62 89 L78 89 L85 82 L85 68" fill="none" stroke="#dbe4ec" stroke-width="2.2" stroke-linejoin="round" opacity="0.9" />
+
+                <!-- 面屏 -->
+                <rect x="46" y="32" width="48" height="34" rx="15" fill="url(#svgBotScreenGrad)" />
+                <path d="M54 38 Q68 33 84 38" fill="none" stroke="#6b7686" stroke-width="2" stroke-linecap="round" opacity="0.5" />
+
+                <!-- 腮红（常显） -->
+                <ellipse cx="52.5" cy="57.5" rx="4" ry="2.5" fill="#f2a7b8" opacity="0.9" />
+                <ellipse cx="87.5" cy="57.5" rx="4" ry="2.5" fill="#f2a7b8" opacity="0.9" />
+              </g>
+
+              <!-- 表情层：开心 / 难过 / 思考 / 默认 -->
+              <g v-if="catMood === 'happy'" class="guided-pet-face is-happy">
+                <path d="M57 50 Q62 44 67 50" fill="none" stroke="#9fe3f2" stroke-width="2.2" stroke-linecap="round" />
+                <path d="M73 50 Q78 44 83 50" fill="none" stroke="#9fe3f2" stroke-width="2.2" stroke-linecap="round" />
+                <path d="M64 55 Q70 60 76 55" fill="none" stroke="#bfe6f2" stroke-width="2" stroke-linecap="round" />
+                <!-- 爱心 -->
+                <path d="M20 34 c-2.2-2.8-6.8-1.2-6.8 2.6 0 3.6 6.8 7 6.8 7 0 0 6.8-3.4 6.8-7 0-3.8-4.6-5.4-6.8-2.6Z" fill="#d9536b" />
+                <path d="M116 72 c-2.2-2.8-6.8-1.2-6.8 2.6 0 3.6 6.8 7 6.8 7 0 0 6.8-3.4 6.8-7 0-3.8-4.6-5.4-6.8-2.6Z" fill="#d9536b" />
+              </g>
+              <g v-else-if="catMood === 'sad'" class="guided-pet-face is-sad">
+                <ellipse cx="62" cy="50" rx="3.4" ry="4" fill="#7fd4e8" />
+                <ellipse cx="78" cy="50" rx="3.4" ry="4" fill="#7fd4e8" />
+                <path d="M56 44.5 L63 42.5" fill="none" stroke="#a9dfee" stroke-width="1.8" stroke-linecap="round" />
+                <path d="M84 44.5 L77 42.5" fill="none" stroke="#a9dfee" stroke-width="1.8" stroke-linecap="round" />
+                <path d="M65 59 Q70 54.5 75 59" fill="none" stroke="#bfe6f2" stroke-width="2" stroke-linecap="round" />
+                <path class="guided-pet-tear" d="M62 55 C 59.6 60, 59.6 63, 62 63 C 64.4 63, 64.4 60, 62 55" fill="#a7d8f0" />
+              </g>
+              <g v-else-if="catMood === 'think'" class="guided-pet-face is-think">
+                <ellipse cx="62" cy="50" rx="2.8" ry="3.4" fill="#7fd4e8" />
+                <ellipse cx="78" cy="50" rx="2.8" ry="3.4" fill="#7fd4e8" />
+                <circle cx="61" cy="48.8" r="0.9" fill="#ffffff" opacity="0.9" />
+                <circle cx="77" cy="48.8" r="0.9" fill="#ffffff" opacity="0.9" />
+                <path d="M65 56.5 Q67.5 58.5 70 56.5 T75 56.5" fill="none" stroke="#bfe6f2" stroke-width="1.8" stroke-linecap="round" />
+                <path class="guided-pet-sweat" d="M104 24 C 100 30, 100 33, 104 33 C 108 33, 107 29, 104 24" fill="#a7d8f0" />
+              </g>
+              <g v-else class="guided-pet-face is-neutral">
+                <g class="guided-pet-eyes">
+                  <ellipse cx="62" cy="49.5" rx="4" ry="4.8" fill="#7fd4e8" />
+                  <ellipse cx="78" cy="49.5" rx="4" ry="4.8" fill="#7fd4e8" />
+                  <ellipse cx="62" cy="51" rx="2.4" ry="2.4" fill="#b9ecf7" opacity="0.85" />
+                  <ellipse cx="78" cy="51" rx="2.4" ry="2.4" fill="#b9ecf7" opacity="0.85" />
+                  <circle cx="60.6" cy="47.4" r="1.2" fill="#ffffff" opacity="0.95" />
+                  <circle cx="76.6" cy="47.4" r="1.2" fill="#ffffff" opacity="0.95" />
+                </g>
+                <path d="M65 56 Q67.5 58.2 70 56 Q72.5 58.2 75 56" fill="none" stroke="#bfe6f2" stroke-width="1.6" stroke-linecap="round" />
+              </g>
+            </svg>
+            <span class="sr-only">线索机器人</span>
+          </button>
+        </div>
+
+        <Transition name="guided-agent-fade">
+          <div
+            v-show="assistantOpen"
+            id="guided-agent-chat"
+            class="guided-pet-chat"
+            role="log"
+            aria-label="线索机器人对话"
+          >
+            <p class="guided-agent-bubble is-assistant">{{ assistantGreeting }}</p>
+            <p v-if="busy" class="guided-agent-bubble is-assistant">让我看看这张照片…</p>
+            <p v-else-if="latestAssistantMessage" class="guided-agent-bubble is-assistant">
+              {{ latestAssistantMessage }}
+            </p>
+            <template v-if="freeTextSubmission">
+              <p class="guided-agent-bubble is-user">{{ freeTextSubmission.text }}</p>
+              <p class="guided-agent-bubble is-assistant">{{ assistantReplyText }}</p>
+            </template>
+            <div class="guided-agent-chips" aria-label="可以补充的线索">
+              <button
+                v-for="chip in clueChips"
+                :key="chip"
+                type="button"
+                class="guided-agent-chip"
+                @click="applyClueChip(chip)"
+              >
+                {{ chip }}
+              </button>
+            </div>
+          </div>
+        </Transition>
+      </div>
+
       <AnimatePresence>
         <motion.p
-          v-if="busy || freeTextSubmission"
+          v-if="(busy || freeTextSubmission) && !assistantOpen"
           class="guided-composer-status-line guided-composer-submission"
           :class="freeTextSubmission ? `is-${freeTextSubmission.status}` : 'is-busy'"
           :role="freeTextSubmission?.status === 'failed' ? 'alert' : 'status'"
@@ -1121,7 +1324,8 @@ watch(stage, (nextStage, previousStage) => {
   scrollbar-gutter: stable;
   scroll-behavior: smooth;
   scroll-padding-top: 8px;
-  padding: 0;
+  /* 给悬浮的线索机器人留出空间，避免遮住最后一条内容。 */
+  padding: 0 0 78px;
   background: transparent;
 }
 
@@ -2110,6 +2314,233 @@ watch(stage, (nextStage, previousStage) => {
 
 .guided-composer.is-busy {
   border-top-color: var(--amber-line);
+}
+
+/* 桌宠：脱离文档流，只占据机器人自身大小，悬浮在输入区右上方。 */
+.guided-pet {
+  position: absolute;
+  right: 18px;
+  bottom: calc(100% - 6px);
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  min-width: 0;
+  max-width: calc(100% - 24px);
+  pointer-events: none;
+}
+
+.guided-pet > * {
+  pointer-events: auto;
+}
+
+.guided-pet-chat {
+  position: relative;
+  display: grid;
+  gap: 6px;
+  width: min(320px, calc(100vw - 40px));
+  max-height: min(320px, 50vh);
+  overflow-y: auto;
+  padding: 14px 12px 12px;
+  border: 1px solid var(--guided-line);
+  border-radius: 12px;
+  background: rgba(13, 21, 25, 0.985);
+  box-shadow: 0 16px 34px rgba(0, 0, 0, 0.45);
+}
+
+.guided-pet-row {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 0;
+}
+
+/* 展开时机器人趴在对话框顶边上，压住对话框上缘。 */
+.guided-pet.is-open .guided-pet-row {
+  position: relative;
+  z-index: 2;
+  margin-right: 12px;
+  margin-bottom: -14px;
+}
+
+.guided-pet-hint {
+  position: relative;
+  margin-bottom: 20px;
+  padding: 5px 10px;
+  border: 1px solid var(--amber-line);
+  border-radius: 10px;
+  border-bottom-right-radius: 3px;
+  background: rgba(13, 21, 25, 0.96);
+  color: var(--amber);
+  font-size: 12px;
+  line-height: 18px;
+  white-space: nowrap;
+  animation: guided-pet-hint 3.6s ease-in-out infinite;
+}
+
+.guided-pet-hint::after {
+  content: '';
+  position: absolute;
+  right: -4px;
+  bottom: 6px;
+  width: 7px;
+  height: 7px;
+  border-top: 1px solid var(--amber-line);
+  border-right: 1px solid var(--amber-line);
+  background: rgba(13, 21, 25, 0.96);
+  transform: rotate(45deg);
+}
+
+.guided-pet-btn {
+  display: grid;
+  flex: 0 0 auto;
+  place-items: center;
+  width: 76px;
+  height: 76px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  transition: transform 0.16s ease;
+}
+
+.guided-pet-btn:hover {
+  transform: translateY(-2px) scale(1.03);
+}
+
+.guided-pet-cat {
+  display: block;
+  width: 76px;
+  height: auto;
+  overflow: visible;
+  animation: guided-pet-bob 3.6s ease-in-out infinite;
+  filter: drop-shadow(0 6px 12px rgba(60, 40, 20, 0.35));
+}
+
+.guided-pet-body {
+  filter: drop-shadow(0 2px 1px rgba(60, 72, 86, 0.22));
+}
+
+.guided-pet-eyes {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: guided-pet-blink 5.4s ease-in-out infinite;
+}
+
+.guided-pet-tear,
+.guided-pet-sweat {
+  transform-box: fill-box;
+  transform-origin: center top;
+  animation: guided-pet-drop 1.9s ease-in-out infinite;
+}
+
+@keyframes guided-pet-drop {
+  0%,
+  100% {
+    transform: translateY(0);
+    opacity: 0.95;
+  }
+  55% {
+    transform: translateY(4px);
+    opacity: 0.5;
+  }
+}
+
+@keyframes guided-pet-bob {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-3px);
+  }
+}
+
+@keyframes guided-pet-blink {
+  0%,
+  92%,
+  100% {
+    transform: scaleY(1);
+  }
+  94%,
+  96% {
+    transform: scaleY(0.12);
+  }
+}
+
+@keyframes guided-pet-hint {
+  0%,
+  100% {
+    transform: translateY(0);
+    opacity: 0.9;
+  }
+  50% {
+    transform: translateY(-3px);
+    opacity: 1;
+  }
+}
+
+.guided-agent-bubble {
+  max-width: 92%;
+  margin: 0;
+  padding: 7px 10px;
+  border-radius: 8px;
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.guided-agent-bubble.is-assistant {
+  justify-self: start;
+  border: 1px solid var(--guided-line);
+  border-bottom-left-radius: 3px;
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--guided-ink);
+}
+
+.guided-agent-bubble.is-user {
+  justify-self: end;
+  border: 1px solid var(--amber-line);
+  border-bottom-right-radius: 3px;
+  background: var(--amber-soft);
+  color: var(--guided-ink);
+}
+
+.guided-agent-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.guided-agent-chip {
+  padding: 4px 9px;
+  border: 1px dashed var(--guided-line-strong);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--guided-muted);
+  font-size: 12px;
+  line-height: 18px;
+  cursor: pointer;
+  transition: border-color 0.16s ease, color 0.16s ease, background 0.16s ease;
+}
+
+.guided-agent-chip:hover {
+  border-color: var(--amber-line);
+  color: var(--amber);
+  background: var(--amber-soft);
+}
+
+.guided-agent-fade-enter-active,
+.guided-agent-fade-leave-active {
+  transition: opacity 0.16s ease, transform 0.16s ease;
+}
+
+.guided-agent-fade-enter-from,
+.guided-agent-fade-leave-to {
+  opacity: 0;
+  transform: translateY(-4px);
 }
 
 .guided-composer-status-line {

@@ -76,7 +76,7 @@ function kindLabel(kind: RegionObservation['kind']): string {
     case 'pixel_signal':
       return '图像测量'
     case 'scene_hypothesis':
-      return '场景线索（仅供参考）'
+      return '场景线索'
     case 'crop_ranking':
       return '裁剪排序'
   }
@@ -107,23 +107,37 @@ function formatNumber(value: number | null | undefined, digits = 3): string {
   return typeof value === 'number' && Number.isFinite(value) ? value.toFixed(digits) : '—'
 }
 
+const NEGATIVE_SCENE_VALUES = new Set(['no_visible_water', 'no_visible_vehicles', 'sparse_green'])
+
 const visibleObservations = computed(() => {
   const report = selectedReport.value
   if (!report) return []
   return report.observations.filter((observation) => {
     // 像素统计只是测量信号，不是分析依据，不在报告中展示
     if (observation.kind === 'pixel_signal') return false
+    // 场景线索只展示画面里确实发现的东西，不展示「未见水体」这类否定项
+    if (observation.kind === 'scene_hypothesis' && NEGATIVE_SCENE_VALUES.has(String(observation.value))) return false
     if (observation.kind !== 'ocr_text') return true
     return canAdoptObservation(report, observation)
   })
 })
+
+/** 与 style.css 中 .region-crop-preview 的 max-height 保持一致。 */
+const CROP_PREVIEW_MAX_HEIGHT = 220
 
 function cropPreviewStyle(report: RegionReport | null): Record<string, string> {
   if (!report) return {}
   const bbox = report.bbox_norm
   const width = report.image.width * bbox.w
   const height = report.image.height * bbox.h
-  return width > 0 && height > 0 ? { aspectRatio: String(width / height) } : {}
+  if (!(width > 0) || !(height > 0)) return {}
+  const ratio = width / height
+  // 竖长的选区不能撑满宽度后被 max-height 压扁：按比例限制宽度，保持裁剪不变形。
+  return {
+    aspectRatio: String(ratio),
+    width: `min(100%, ${Math.round(ratio * CROP_PREVIEW_MAX_HEIGHT)}px)`,
+    marginInline: 'auto',
+  }
 }
 
 function cropImageStyle(report: RegionReport | null): Record<string, string> {
@@ -267,6 +281,25 @@ function adoptionClassFor(report: RegionReport, observation: RegionObservation):
       <article v-if="selectedReport" class="region-report-detail">
         <p class="region-report-summary">{{ selectedReport.summary || '没有摘要。' }}</p>
 
+        <section v-if="selectedReport.landmark" class="region-landmark">
+          <div class="region-landmark-head">
+            <span class="region-report-kicker">LANDMARK</span>
+            <strong>「{{ selectedReport.landmark.label }}」</strong>
+          </div>
+          <p v-if="selectedReport.landmark.place" class="region-landmark-place">
+            {{ selectedReport.landmark.place }}
+          </p>
+          <div v-if="selectedReport.landmark.image_url" class="region-landmark-cutout">
+            <img
+              :src="selectedReport.landmark.image_url"
+              :alt="selectedReport.landmark.label + ' 抠图'"
+            >
+          </div>
+          <p v-if="selectedReport.landmark.image_url" class="region-landmark-note">
+            已把这个物体单独描边抠选出来。
+          </p>
+        </section>
+
         <div class="region-crop-preview" :style="cropPreviewStyle(selectedReport)">
           <img
             v-if="imageUrl"
@@ -395,6 +428,66 @@ function adoptionClassFor(report: RegionReport, observation: RegionObservation):
 </template>
 
 <style scoped>
+.region-landmark {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  border: 1px solid var(--amber-line);
+  border-radius: var(--radius-sm);
+  background: var(--amber-soft);
+}
+
+.region-landmark-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: baseline;
+}
+
+.region-landmark-head strong {
+  color: var(--ink);
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 24px;
+}
+
+.region-landmark-place {
+  color: var(--amber);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 20px;
+}
+
+.region-landmark-cutout {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 120px;
+  padding: 8px;
+  border-radius: var(--radius-xs);
+  background-color: rgba(255, 255, 255, 0.02);
+  background-image:
+    linear-gradient(45deg, rgba(255, 255, 255, 0.06) 25%, transparent 25%, transparent 75%, rgba(255, 255, 255, 0.06) 75%),
+    linear-gradient(45deg, rgba(255, 255, 255, 0.06) 25%, transparent 25%, transparent 75%, rgba(255, 255, 255, 0.06) 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 8px 8px;
+}
+
+.region-landmark-cutout img {
+  display: block;
+  max-width: 100%;
+  max-height: 180px;
+  object-fit: contain;
+}
+
+.region-landmark-note {
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 20px;
+}
+
 .region-adoption {
   display: flex;
   flex-direction: column;

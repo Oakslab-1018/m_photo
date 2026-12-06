@@ -25,6 +25,14 @@ export default defineConfig({
         target: 'http://127.0.0.1:8000',
         changeOrigin: true,
       },
+      // Map tile proxy: browser → local dev server → Esri.
+      // Some networks block direct browser requests to the tile host; routing
+      // through the dev server avoids that while keeping the same imagery.
+      '/tiles-esri': {
+        target: 'https://server.arcgisonline.com',
+        changeOrigin: true,
+        rewrite: (p) => p.replace(/^\/tiles-esri/, '/ArcGIS/rest/services'),
+      },
     },
   },
   test: {

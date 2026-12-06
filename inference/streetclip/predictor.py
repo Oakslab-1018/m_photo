@@ -44,6 +44,7 @@ from .scene import (
     SCENE_UNCERTAIN_MARGIN_THRESHOLD,
     iter_scene_prompts,
 )
+from .landmarks import GENERIC_PROMPTS, LANDMARKS, LANDMARK_MAX_CANDIDATES
 from .schema import build_prediction, build_scene_analysis
 from services.city_scene_contract import (
     MAX_CITY_SCENE_CITIES,
@@ -57,6 +58,13 @@ logger = logging.getLogger(__name__)
 
 MAX_CITY_SCENE_PROTOTYPE_CACHE_ENTRIES = 32
 
+# Multi-view ensemble: average L2-normalized embeddings over a fixed set of
+# square crops (a global center crop plus zoomed center/corner crops). CLIP
+# zero-shot localization is sensitive to which image region is cropped, so
+# averaging several views improves country/city/landmark/scene matching.
+MULTIVIEW_CROP_SIZE = 336
+MULTIVIEW_SCALES = (1.0, 1.3)
+
 
 class PredictorUnavailableError(RuntimeError):
     """Raised when the model cannot be loaded or executed safely."""
@@ -64,6 +72,10 @@ class PredictorUnavailableError(RuntimeError):
 
 class SceneAnalysisUnavailableError(PredictorUnavailableError):
     """Raised when the real scene-analysis capability cannot run."""
+
+
+class LandmarkAnalysisUnavailableError(PredictorUnavailableError):
+    """Raised when the zero-shot landmark capability cannot run."""
 
 
 @runtime_checkable
@@ -90,6 +102,48 @@ def _l2_normalize_numpy(matrix: np.ndarray) -> np.ndarray:
     norms = np.linalg.norm(matrix, axis=-1, keepdims=True)
     norms = np.where(norms <= 1e-12, 1.0, norms)
     return np.ascontiguousarray(matrix / norms, dtype=np.float32)
+
+
+def build_multiview_crops(
+    image: Any,
+    *,
+    crop_size: int = MULTIVIEW_CROP_SIZE,
+    scales: tuple[float, ...] = MULTIVIEW_SCALES,
+) -> list[Any]:
+    """Return a fixed set of square crops for multi-view embedding ensemble.
+
+    The full-image context is captured by one center crop at scale 1.0. Zoomed
+    details are captured by center + four corner crops at each larger scale.
+    Aspect ratio is preserved and every crop is ``crop_size`` x ``crop_size``
+    (matching the model's processor input), so the processor's own resize and
+    center-crop become no-ops and only normalization is applied.
+    """
+    from PIL import Image
+
+    crops: list[Any] = []
+    width, height = image.size
+    for scale in scales:
+        target_short = max(crop_size, int(round(crop_size * scale)))
+        if width >= height:
+            new_width = max(crop_size, int(round(width * target_short / height)))
+            new_height = target_short
+        else:
+            new_height = max(crop_size, int(round(height * target_short / width)))
+            new_width = target_short
+        resized = image.resize((new_width, new_height), Image.Resampling.BICUBIC)
+        if scale <= 1.0:
+            positions = [((new_width - crop_size) // 2, (new_height - crop_size) // 2)]
+        else:
+            positions = [
+                (0, 0),
+                (new_width - crop_size, 0),
+                (0, new_height - crop_size),
+                (new_width - crop_size, new_height - crop_size),
+                ((new_width - crop_size) // 2, (new_height - crop_size) // 2),
+            ]
+        for left, top in positions:
+            crops.append(resized.crop((left, top, left + crop_size, top + crop_size)))
+    return crops
 
 
 class StreetClipPredictor:
@@ -124,6 +178,8 @@ class StreetClipPredictor:
         self._city_cache_limit = max(1, int(CITY_TEXT_FEATURE_CACHE_COUNTRIES))
         self._scene_cache_lock = threading.Lock()
         self._scene_text_cache: tuple[np.ndarray, ...] | None = None
+        self._landmark_cache_lock = threading.Lock()
+        self._landmark_text_cache: tuple[np.ndarray, np.ndarray] | None = None
         self._city_scene_cache_lock = threading.Lock()
         self._city_scene_compute_lock = threading.Lock()
         self._city_scene_cache: "OrderedDict[tuple[Any, ...], np.ndarray]" = (
@@ -239,13 +295,46 @@ class StreetClipPredictor:
         self._torch = torch
         return torch
 
+    def _crop_size(self) -> int:
+        """Resolve the model processor's input crop size (cached fallback)."""
+        processor = self._processor
+        if processor is not None:
+            crop = getattr(processor, "crop_size", None)
+            if isinstance(crop, dict):
+                height = crop.get("height")
+                width = crop.get("width")
+                if isinstance(height, int) and isinstance(width, int):
+                    return min(height, width)
+            if isinstance(crop, int):
+                return int(crop)
+            size = getattr(processor, "size", None)
+            if isinstance(size, dict):
+                edge = size.get("shortest_edge") or size.get("height") or size.get("width")
+                if isinstance(edge, int):
+                    return int(edge)
+            if isinstance(size, int):
+                return int(size)
+        return MULTIVIEW_CROP_SIZE
+
     def encode_image(self, image: Any) -> np.ndarray:
         """Thread-safe shared encoder: PIL image -> CPU normalized float32 vector.
 
         Single-image callers use the same bounded batch path with a one-image
         list, so their exact embedding computation and OOM fallback remain
-        consistent with ``encode_images``.
+        consistent with ``encode_images``. When multi-view is enabled, the
+        embedding is an average of several square crops (see
+        ``build_multiview_crops``) so ranking/scene/landmark matching sees more
+        of the image than a single center crop.
         """
+        if getattr(self.settings, "multiview_enabled", True):
+            crops = build_multiview_crops(image, crop_size=self._crop_size())
+            if crops:
+                rows = self.encode_images(crops)
+                mean = rows.mean(axis=0, dtype=np.float64)
+                norm = float(np.linalg.norm(mean))
+                if norm > 1e-12:
+                    mean = mean / norm
+                return np.ascontiguousarray(mean, dtype=np.float32)
         return self.encode_images([image])[0]
 
     @staticmethod
@@ -592,6 +681,135 @@ class StreetClipPredictor:
                 f"StreetCLIP scene analysis failed: {exc}"
             ) from exc
 
+    def _landmark_text_features(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return normalized landmark and generic-scene prototypes (cached).
+
+        The fixed vocabulary from ``landmarks.py`` is flattened once, encoded in
+        one bounded text batch and averaged per landmark. Generic prompts stay
+        separate so a caller can suppress a landmark claim that is no stronger
+        than an ordinary-scene description.
+        """
+        if not self._ready or self._model is None:
+            raise LandmarkAnalysisUnavailableError("model is not loaded")
+        with self._landmark_cache_lock:
+            cached = self._landmark_text_cache
+            if cached is not None:
+                return cached
+
+            prompts: list[str] = []
+            spans: list[tuple[int, int]] = []
+            for landmark in LANDMARKS:
+                start = len(prompts)
+                prompts.extend(landmark.prompts)
+                spans.append((start, len(prompts)))
+            generic_start = len(prompts)
+            prompts.extend(GENERIC_PROMPTS)
+            try:
+                flat = self._encode_text_prompts(prompts)
+            except PredictorUnavailableError as exc:
+                raise LandmarkAnalysisUnavailableError(
+                    f"StreetCLIP landmark text encoding failed: {exc}"
+                ) from exc
+            if flat.ndim != 2 or flat.shape[0] != len(prompts):
+                raise LandmarkAnalysisUnavailableError(
+                    "StreetCLIP returned an invalid landmark text embedding matrix"
+                )
+
+            landmark_rows: list[np.ndarray] = []
+            for start, end in spans:
+                rows = flat[start:end]
+                if rows.shape[0] <= 0:
+                    raise LandmarkAnalysisUnavailableError(
+                        "landmark prompt rows are incomplete"
+                    )
+                averaged = rows.mean(axis=0, dtype=np.float32)
+                landmark_rows.append(_l2_normalize_numpy(averaged.reshape(1, -1))[0])
+            generic_rows = flat[generic_start:]
+            resolved = (
+                np.ascontiguousarray(np.stack(landmark_rows, axis=0), dtype=np.float32),
+                np.ascontiguousarray(_l2_normalize_numpy(generic_rows), dtype=np.float32),
+            )
+            self._landmark_text_cache = resolved
+            return resolved
+
+    def landmark_text_scores(self, image_vector: np.ndarray) -> dict[str, Any]:
+        """Return bounded top landmark candidates for one shared image vector.
+
+        ``margin`` is the gap to the runner-up landmark and ``generic_margin``
+        is the gap to the best ordinary-scene prompt. Both are raw cosine gaps,
+        never probabilities; callers decide their own display thresholds.
+        """
+        if not self._ready or self._model is None:
+            raise LandmarkAnalysisUnavailableError("model is not loaded")
+        try:
+            query = np.asarray(image_vector, dtype=np.float32)
+        except (TypeError, ValueError) as exc:
+            raise LandmarkAnalysisUnavailableError(
+                "landmark scoring requires a numeric image vector"
+            ) from exc
+        if query.ndim != 1 or query.size == 0:
+            raise LandmarkAnalysisUnavailableError(
+                "landmark scoring requires a 1-D image vector"
+            )
+        norm = float(np.linalg.norm(query.astype(np.float64)))
+        if not math.isfinite(norm) or norm <= 1e-12:
+            raise LandmarkAnalysisUnavailableError(
+                "landmark scoring requires a non-zero finite image vector"
+            )
+        query = query / np.float32(norm)
+
+        try:
+            landmark_features, generic_features = self._landmark_text_features()
+            if landmark_features.shape[0] != len(LANDMARKS):
+                raise LandmarkAnalysisUnavailableError(
+                    "landmark text feature count mismatch"
+                )
+            if landmark_features.shape[1] != query.shape[0]:
+                raise LandmarkAnalysisUnavailableError(
+                    "landmark text feature dimension does not match the image encoder"
+                )
+            scores = landmark_features @ query
+            generic_scores = (
+                generic_features @ query if generic_features.size else np.empty(0)
+            )
+            ranked: list[tuple[Any, float]] = []
+            for landmark, raw_score in zip(LANDMARKS, scores):
+                score = float(raw_score)
+                if not math.isfinite(score):
+                    raise LandmarkAnalysisUnavailableError(
+                        f"landmark cosine is non-finite for {landmark.value}"
+                    )
+                ranked.append((landmark, min(1.0, max(-1.0, score))))
+            ranked.sort(key=lambda item: (-item[1], item[0].value))
+            top = ranked[:LANDMARK_MAX_CANDIDATES]
+            margin = top[0][1] - top[1][1] if len(top) >= 2 else 0.0
+            generic_max = float(generic_scores.max()) if generic_scores.size else 0.0
+            if not math.isfinite(generic_max):
+                raise LandmarkAnalysisUnavailableError(
+                    "landmark generic cosine is non-finite"
+                )
+            return {
+                "candidates": [
+                    {
+                        "value": landmark.value,
+                        "label": landmark.label,
+                        "country_iso": landmark.country_iso,
+                        "city": landmark.city,
+                        "city_zh": landmark.city_zh,
+                        "raw_cosine": score,
+                    }
+                    for landmark, score in top
+                ],
+                "margin": max(0.0, float(margin)),
+                "generic_margin": float(top[0][1] - generic_max),
+            }
+        except LandmarkAnalysisUnavailableError:
+            raise
+        except Exception as exc:  # pragma: no cover - defensive
+            raise LandmarkAnalysisUnavailableError(
+                f"StreetCLIP landmark analysis failed: {exc}"
+            ) from exc
+
     def city_text_scores(
         self,
         image_vector: np.ndarray,
@@ -923,6 +1141,8 @@ class StreetClipPredictor:
         self._device = "unloaded"
         with self._scene_cache_lock:
             self._scene_text_cache = None
+        with self._landmark_cache_lock:
+            self._landmark_text_cache = None
         with self._city_cache_lock:
             self._city_cache.clear()
             self._city_locks.clear()
@@ -936,9 +1156,12 @@ class StreetClipPredictor:
 
 __all__ = [
     "MAX_CITY_SCENE_PROTOTYPE_CACHE_ENTRIES",
+    "MULTIVIEW_CROP_SIZE",
+    "MULTIVIEW_SCALES",
     "Predictor",
     "PredictorUnavailableError",
     "SceneAnalysisUnavailableError",
     "StreetClipPredictor",
+    "build_multiview_crops",
 ]
 
